@@ -15,6 +15,7 @@ import re
 import subprocess
 import sys
 import time
+import zipfile
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -35,7 +36,11 @@ log = logging.getLogger("bot")
 
 # ---------------- Config ----------------
 BOT_TOKEN = os.environ["BOT_TOKEN"]
-OPENROUTER_KEY = os.environ["OPENROUTER_KEY"]
+OPENROUTER_KEY = os.environ.get("OPENROUTER_KEY", "")
+GROQ_KEY = os.environ.get("GROQ_API_KEY", "")
+CEREBRAS_KEY = os.environ.get("CEREBRAS_API_KEY", "")
+if not (GROQ_KEY or CEREBRAS_KEY or OPENROUTER_KEY):
+    raise SystemExit("Set GROQ_API_KEY (recommended), CEREBRAS_API_KEY or OPENROUTER_KEY in the environment variables.")
 ALLOWED = set()
 for part in os.environ.get("ALLOWED_USERS", "").split(","):
     part = part.strip()
@@ -57,10 +62,31 @@ PREFERRED = [
     "google/gemma-3-27b-it:free",
 ]
 
+# Providers are tried in this order: Groq (fastest), Cerebras, OpenRouter.
+PROVIDERS = {}
+if GROQ_KEY:
+    PROVIDERS["groq"] = {
+        "base": "https://api.groq.com/openai/v1", "key": GROQ_KEY, "limit": 4,
+        "pref": ["openai/gpt-oss-120b", "llama-3.3-70b-versatile", "qwen/qwen3-32b",
+                 "openai/gpt-oss-20b", "llama-3.1-8b-instant"],
+    }
+if CEREBRAS_KEY:
+    PROVIDERS["cerebras"] = {
+        "base": "https://api.cerebras.ai/v1", "key": CEREBRAS_KEY, "limit": 3,
+        "pref": ["gpt-oss-120b", "llama-3.3-70b", "qwen-3-235b-a22b-instruct-2507", "llama3.1-8b"],
+    }
+if OPENROUTER_KEY:
+    PROVIDERS["openrouter"] = {
+        "base": "https://openrouter.ai/api/v1", "key": OPENROUTER_KEY, "limit": 4, "pref": PREFERRED,
+    }
+SKIP_MODELS = ("whisper", "guard", "tts", "orpheus", "playai", "allam", "embed", "safeguard")
+
 SYSTEM_PROMPT = """You are a capable AI agent inside a Telegram bot. You have a private workspace (a folder) and tools.
-Tools: create_file, read_file, list_files, send_file, run_python, run_shell, web_fetch, web_search.
+Tools: create_file, send_zip, read_file, list_files, send_file, run_python, run_shell, web_fetch, web_search.
 Rules:
+- Be FAST. Use as few tool calls as possible. Don't explain a plan first, just do the work.
 - When asked to make a file (txt, md, csv, html, code, docx, xlsx, pdf...), create it in the workspace and then call send_file so the user receives it. Never say you cannot create files.
+- For a project with several files (e.g. an iOS Theos tweak), make ONE send_zip call with all the files. For a Theos tweak the files are: Tweak.x, Makefile, control, and <Name>.plist. Do NOT install or build Theos here, there is no iOS SDK on this server. The user compiles it elsewhere. Just write correct Theos/Logos code and send the zip.
 - For calculations, data work, or generating binary files, write Python and run it with run_python. Libraries available: requests, openpyxl, python-docx, fpdf2.
 - Use web_search / web_fetch for anything current or that you don't know.
 - If a tool errors, read the error, fix the problem and try again.
@@ -73,6 +99,14 @@ TOOLS = [
         "parameters": {"type": "object", "properties": {
             "name": {"type": "string", "description": "File name, e.g. notes.txt or src/app.py"},
             "content": {"type": "string"}}, "required": ["name", "content"]}}},
+    {"type": "function", "function": {
+        "name": "send_zip",
+        "description": "Create a zip from several files and send it to the user in ONE step. "
+                       "files is an object mapping file path to file content, e.g. {\"Tweak.x\": \"...\", \"Makefile\": \"...\"}.",
+        "parameters": {"type": "object", "properties": {
+            "zip_name": {"type": "string", "description": "e.g. MyTweak.zip"},
+            "files": {"type": "object", "additionalProperties": {"type": "string"}}},
+            "required": ["zip_name", "files"]}}},
     {"type": "function", "function": {
         "name": "read_file", "description": "Read a text file from the workspace.",
         "parameters": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}}},
@@ -172,6 +206,20 @@ def exec_tool(name: str, args: dict, ws: Path, outbox: list) -> str:
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(args.get("content", ""), encoding="utf-8")
             return f"Created {args['name']} ({p.stat().st_size} bytes)"
+        if name == "send_zip":
+            zname = re.sub(r"[^\w.\- ]", "_", str(args["zip_name"]))
+            if not zname.lower().endswith(".zip"):
+                zname += ".zip"
+            files = args["files"]
+            if isinstance(files, str):
+                files = json.loads(files)
+            zp = safe_path(ws, zname)
+            with zipfile.ZipFile(zp, "w", zipfile.ZIP_DEFLATED) as z:
+                for fname, content in files.items():
+                    safe_path(ws, fname)  # rejects paths outside the workspace
+                    z.writestr(fname, content)
+            outbox.append(zp)
+            return f"Created {zname} with {len(files)} files and queued it to be sent to the user"
         if name == "read_file":
             p = safe_path(ws, args["name"])
             return clip(p.read_text(encoding="utf-8", errors="replace"), 6000)
@@ -209,45 +257,62 @@ class LLMError(Exception):
     pass
 
 
+async def provider_models(name: str, cfg: dict) -> list[str]:
+    ids = []
+    try:
+        r = await HTTP.get(cfg["base"] + "/models", headers={"Authorization": f"Bearer {cfg['key']}"}, timeout=15)
+        data = r.json()["data"]
+        if name == "openrouter":
+            data = [m for m in data
+                    if m["id"].endswith(":free") and "tools" in (m.get("supported_parameters") or [])]
+            data.sort(key=lambda m: -(m.get("context_length") or 0))
+        ids = [m["id"] for m in data if not any(s in m["id"].lower() for s in SKIP_MODELS)]
+    except Exception as e:
+        log.warning("%s model list failed: %s", name, e)
+    pref = cfg["pref"]
+    ordered = ([m for m in pref if m in ids] + [m for m in ids if m not in pref]) if ids else list(pref)
+    return ordered[:cfg["limit"]]
+
+
 async def free_models() -> list[str]:
+    """Returns entries like 'groq|openai/gpt-oss-120b', fastest provider first."""
     if _models_cache["list"] and time.time() - _models_cache["t"] < 6 * 3600:
         return _models_cache["list"]
     lst = []
-    try:
-        r = await HTTP.get("https://openrouter.ai/api/v1/models", timeout=15)
-        rank = lambda i: PREFERRED.index(i) if i in PREFERRED else 99
-        data = [m for m in r.json()["data"]
-                if m["id"].endswith(":free") and "tools" in (m.get("supported_parameters") or [])]
-        data.sort(key=lambda m: (rank(m["id"]), -(m.get("context_length") or 0)))
-        lst = [m["id"] for m in data]
-    except Exception as e:
-        log.warning("model list failed: %s", e)
-    lst = lst or PREFERRED
+    for name, cfg in PROVIDERS.items():
+        lst += [f"{name}|{m}" for m in await provider_models(name, cfg)]
     _models_cache.update(t=time.time(), list=lst)
     return lst
 
 
 async def call_llm(messages: list, order: list[str]):
     errors = []
-    for model in order[:6]:
+    bad = set()  # providers with a bad key
+    for key in order[:8]:
+        prov, model = key.split("|", 1)
+        cfg = PROVIDERS.get(prov)
+        if not cfg or prov in bad:
+            continue
+        label = f"{prov}/{model.replace(':free', '')}"
         try:
             r = await HTTP.post(
-                "https://openrouter.ai/api/v1/chat/completions",
-                headers={"Authorization": f"Bearer {OPENROUTER_KEY}", "Content-Type": "application/json"},
+                cfg["base"] + "/chat/completions",
+                headers={"Authorization": f"Bearer {cfg['key']}", "Content-Type": "application/json"},
                 json={"model": model, "messages": messages, "tools": TOOLS, "tool_choice": "auto"},
+                timeout=60,
             )
             if r.status_code != 200:
-                errors.append(f"{model.replace(':free', '')}: {r.status_code} {r.text[:200]}")
+                errors.append(f"{label}: {r.status_code} {r.text[:200]}")
                 if r.status_code == 401:
-                    break
+                    bad.add(prov)
                 continue
             data = r.json()
             if "choices" not in data:
-                errors.append(f"{model.replace(':free', '')}: {str(data)[:200]}")
+                errors.append(f"{label}: {str(data)[:200]}")
                 continue
-            return data["choices"][0]["message"], model
+            return data["choices"][0]["message"], key
         except Exception as e:
-            errors.append(f"{model.replace(':free', '')}: {type(e).__name__} {e}")
+            errors.append(f"{label}: {type(e).__name__} {e}")
     raise LLMError("\n\n".join(errors[:3]) or "No models available")
 
 
@@ -378,7 +443,8 @@ async def cmd_model(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     for m in models[:10]:
         if len(m) > 60:
             continue
-        rows.append([InlineKeyboardButton(("✅ " if m == cur else "") + m.replace(":free", ""), callback_data="m:" + m)])
+        label = m.replace("|", ": ").replace(":free", "")
+        rows.append([InlineKeyboardButton(("✅ " if m == cur else "") + label, callback_data="m:" + m)])
     await update.message.reply_text("Choose a model (tool-capable free models):", reply_markup=InlineKeyboardMarkup(rows))
 
 
