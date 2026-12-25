@@ -44,9 +44,9 @@ for part in os.environ.get("ALLOWED_USERS", "").split(","):
 
 WORKSPACE_ROOT = Path(os.environ.get("WORKSPACE_DIR", "/tmp/workspace"))
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET") or hashlib.sha256(BOT_TOKEN.encode()).hexdigest()[:32]
-MAX_STEPS = 10          # max tool-use rounds per message
+MAX_STEPS = int(os.environ.get("MAX_STEPS", "30"))        # max tool-use rounds per message
 MAX_HISTORY = 20        # messages remembered per chat
-RUN_TIMEOUT = 60        # seconds a code/shell run may take
+RUN_TIMEOUT = int(os.environ.get("RUN_TIMEOUT", "240"))   # seconds a code/shell run may take
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36"
 
 PREFERRED = [
@@ -119,6 +119,13 @@ def safe_path(ws: Path, name: str) -> Path:
 
 def clip(text: str, n: int = 3500) -> str:
     return text if len(text) <= n else text[:n] + f"\n...[cut, {len(text) - n} more chars]"
+
+
+def trim_history(h: list, n: int) -> list:
+    h = h[-n:]
+    while h and h[0].get("role") != "user":  # never start in the middle of a tool exchange
+        h = h[1:]
+    return h
 
 
 def run_proc(cmd, ws: Path, shell: bool) -> str:
@@ -255,6 +262,7 @@ async def run_agent(chat_id: int, user_text: str, typing) -> tuple[str, list]:
     order = ([chosen] + [m for m in models if m != chosen]) if chosen != "auto" else list(models)
 
     final = ""
+    stopped = False
     for _ in range(MAX_STEPS):
         await typing()
         msg, used = await call_llm(messages, order)
@@ -277,11 +285,17 @@ async def run_agent(chat_id: int, user_text: str, typing) -> tuple[str, list]:
                 result = await asyncio.to_thread(exec_tool, fn["name"], args, ws, outbox)
             messages.append({"role": "tool", "tool_call_id": c["id"], "content": result})
     else:
-        final = "Stopped: too many steps for one request. Ask me to continue."
+        stopped = True
+        final = "Stopped: too many steps for one request. Say 'continue' and I'll pick up where I left off."
 
-    hist.append({"role": "user", "content": user_text})
-    hist.append({"role": "assistant", "content": final or "(done)"})
-    HISTORY[chat_id] = hist[-MAX_HISTORY:]
+    if stopped:
+        # keep the tool work in memory so "continue" resumes instead of starting over
+        kept = messages[1:] + [{"role": "assistant", "content": final}]
+        HISTORY[chat_id] = trim_history(kept, 40)
+    else:
+        hist.append({"role": "user", "content": user_text})
+        hist.append({"role": "assistant", "content": final or "(done)"})
+        HISTORY[chat_id] = trim_history(hist, MAX_HISTORY)
     return final, outbox
 
 
