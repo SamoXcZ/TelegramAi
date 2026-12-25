@@ -1,0 +1,6 @@
+python-telegram-bot[webhooks]>=21.6,<22
+httpx>=0.27
+requests
+openpyxl
+python-docx
+fpdf2
