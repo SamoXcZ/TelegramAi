@@ -448,6 +448,8 @@ async def post_init(app):
 
 
 def main():
+    # Python 3.14+ no longer creates an event loop automatically, python-telegram-bot needs one.
+    asyncio.set_event_loop(asyncio.new_event_loop())
     if not ALLOWED:
         log.warning("ALLOWED_USERS is empty: the bot will refuse everyone and show their Telegram ID.")
     app = ApplicationBuilder().token(BOT_TOKEN).post_init(post_init).build()
