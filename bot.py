@@ -36,9 +36,13 @@ log = logging.getLogger("bot")
 
 # ---------------- Config ----------------
 BOT_TOKEN = os.environ["BOT_TOKEN"]
-OPENROUTER_KEY = os.environ.get("OPENROUTER_KEY", "")
-GROQ_KEY = os.environ.get("GROQ_API_KEY", "")
-CEREBRAS_KEY = os.environ.get("CEREBRAS_API_KEY", "")
+def env_key(name: str) -> str:
+    return os.environ.get(name, "").strip().strip("\"'").strip()
+
+
+OPENROUTER_KEY = env_key("OPENROUTER_KEY")
+GROQ_KEY = env_key("GROQ_API_KEY")
+CEREBRAS_KEY = env_key("CEREBRAS_API_KEY")
 if not (GROQ_KEY or CEREBRAS_KEY or OPENROUTER_KEY):
     raise SystemExit("Set GROQ_API_KEY (recommended), CEREBRAS_API_KEY or OPENROUTER_KEY in the environment variables.")
 ALLOWED = set()
