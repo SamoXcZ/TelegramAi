@@ -63,7 +63,10 @@ WORKSPACE_ROOT = Path(os.environ.get("WORKSPACE_DIR", "/tmp/workspace"))
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET") or hashlib.sha256(BOT_TOKEN.encode()).hexdigest()[:32]
 MAX_STEPS = int(os.environ.get("MAX_STEPS", "30"))        # max tool-use rounds per message
 FIX_STEPS = int(os.environ.get("FIX_STEPS", "120"))       # the same while a build is failing and being fixed
-MAX_ROUNDS = max(1, int(os.environ.get("MAX_ROUNDS", "10")))   # how often a long job may reach that limit and continue by itself
+MAX_ROUNDS = max(1, int(os.environ.get("MAX_ROUNDS", "50")))   # how often a long job may reach that limit and continue by itself
+MAX_GIVE_UPS = 3        # how often a job goes on with fresh notes after the AI gave up on a failing build
+MAX_RESTARTS = 5        # restarts shortly after each other before a job is no longer resumed by itself
+AI_WAIT_HOURS = float(os.environ.get("AI_WAIT_HOURS", "26"))   # how long a job waits when the AI's free limit is used up
 LLM_TIMEOUT = int(os.environ.get("LLM_TIMEOUT", "90"))    # seconds to wait for one AI reply, then the next model is tried
 API_RPM = int(os.environ.get("API_RPM", "10"))    # requests per minute your own API allows, 0 = no limit
 MAX_HISTORY = 20        # messages remembered per chat
@@ -129,7 +132,7 @@ include $(THEOS_MAKE_PATH)/tweak.mk
 Makefile recipes need real tabs. Scheme is "rootless" for modern jailbreaks (iOS 15+), "rootful" for older ones.
 You can compile and inspect, but you cannot run iOS code here, so tell the user to test on their device.
 
-This server has very little memory. If a result says MEMORY LIMIT, do not repeat the same command: use build_on_github if you
+This server has very little memory. Never compile with run_shell, always use the build tools. If a result says MEMORY LIMIT, do not repeat the same command: use build_on_github if you
 have that tool, otherwise compile less at once or tell the user the project is too big for this server.
 When a build fails, read the errors, fix the code with edit_file and build again until it succeeds or you are sure you can't fix it.
 Fix the real cause: never delete or comment out features just to make it compile without telling the user.
@@ -220,7 +223,7 @@ BACKUP_SIG: dict[int, str] = {}
 BACKUP_TIME: dict[int, float] = {}
 BACKUP_LOCKS: dict[int, asyncio.Lock] = {}
 BUSY: dict[int, dict] = {}               # the running request, saved in the backup so a crash can be reported
-INTERRUPTED: dict[int, str] = {}         # a request that was cut off by a restart
+INTERRUPTED: dict[int, dict] = {}        # a request that was cut off by a restart
 READ_ONLY = {"read_file", "list_files", "web_fetch", "web_search"}
 _models_cache = {"t": 0.0, "list": []}
 HTTP = httpx.AsyncClient(timeout=90)
@@ -331,6 +334,7 @@ class Job:
         self.steps: list[list] = []     # [icon, text]
         self.pct: int | None = None     # only known for builds
         self.detail = "Thinking"
+        self.waiting = False            # for hours maybe: update the message less often
         self.notes = ""                 # the AI's own notes about a long job: what is done, what is next
 
     def start(self, text: str) -> list:
@@ -375,23 +379,25 @@ def total_memory() -> int:
     """Bytes the bot and its commands may use together, 0 if unknown."""
     if MEM_LIMIT_MB:
         return MEM_LIMIT_MB * MB
+    # Render can show the memory of the whole machine here, so its smallest plan is assumed. MEM_LIMIT_MB overrides it.
+    limits = [512 * MB] if os.environ.get("RENDER") else []
     for f in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
         try:
-            n = int(Path(f).read_text())
-            if n < 1 << 40:
-                return n
+            limits.append(int(Path(f).read_text()))
         except (OSError, ValueError):  # not there, or "max"
             pass
-    return 512 * MB if os.environ.get("RENDER") else 0
+    n = min(limits, default=0)
+    return n if n < 1 << 40 else 0
 
 
 def used_memory(pid: str) -> int:
-    """Memory of a process that cannot be reclaimed (mapped program files do not count)."""
+    """Memory of a process that cannot be reclaimed (mapped program files do not count, if the system tells them apart)."""
     try:
         text = Path("/proc", pid, "status").read_text()
     except OSError:
         return 0
-    return sum(int(n) for n in re.findall(r"^(?:RssAnon|RssShmem):\s+(\d+)", text, re.M)) * 1024
+    parts = re.findall(r"^(?:RssAnon|RssShmem):\s+(\d+)", text, re.M) or re.findall(r"^VmRSS:\s+(\d+)", text, re.M)
+    return sum(map(int, parts)) * 1024
 
 
 def commands_memory() -> int:
@@ -400,8 +406,35 @@ def commands_memory() -> int:
     return sum(used_memory(p) for p in os.listdir("/proc") if p.isdigit() and p != me)
 
 
+def group_memory() -> int:
+    """What the system itself counts for this container, without file caches. 0 if it doesn't say."""
+    try:
+        stat = dict(line.split() for line in Path("/sys/fs/cgroup/memory.stat").read_text().splitlines())
+        return int(stat["anon"]) + int(stat.get("shmem", 0))
+    except (OSError, ValueError, KeyError):
+        return 0
+
+
+def memory_in_use() -> int:
+    return max(used_memory("self") + commands_memory(), group_memory())
+
+
 def out_of_memory(total: int) -> bool:
-    return bool(total) and used_memory("self") + commands_memory() > total - MEM_SPARE_MB * MB
+    return bool(total) and memory_in_use() > total - MEM_SPARE_MB * MB
+
+
+def memory_report() -> str:
+    def first(f: str) -> str:
+        try:
+            return Path(f).read_text().split("\n")[0][:80]
+        except OSError:
+            return "-"
+    disk = next((m.split()[2] for m in (Path("/proc/mounts").read_text().splitlines() if os.path.exists("/proc/mounts") else [])
+                 if m.split()[1] == "/tmp"), "same as /")
+    return (f"limit {total_memory() // MB}MB, bot {used_memory('self') // MB}MB, commands {commands_memory() // MB}MB, "
+            f"group {group_memory() // MB}MB, memory.max {first('/sys/fs/cgroup/memory.max')}, "
+            f"memory.current {first('/sys/fs/cgroup/memory.current')}, RssAnon {'RssAnon' in (Path('/proc/self/status').read_text())}, "
+            f"/tmp {disk}, kernel {os.uname().release}")
 
 
 def run_proc(cmd, ws: Path, shell: bool, cwd: Path | None = None, watch=None, timeout: int = 0) -> tuple[int, str]:
@@ -434,6 +467,7 @@ def run_proc(cmd, ws: Path, shell: bool, cwd: Path | None = None, watch=None, ti
                     if out_of_memory(total):
                         kill_group(p)
                         memory = True
+                        log.warning("command stopped, %d of %dMB used", memory_in_use() // MB, total // MB)
                         note = (f"\n[MEMORY LIMIT: stopped, because this server only has {total // MB}MB of memory. "
                                 "Running the same command again will not help.]")
                         break
@@ -805,7 +839,7 @@ def exec_tool(name: str, args: dict, ws: Path, outbox: list) -> str:
 
 # ---------------- AI providers ----------------
 class LLMError(Exception):
-    pass
+    temporary = False   # True: a limit or an outage, the same request can work later
 
 
 async def provider_models(name: str, cfg: dict) -> list[str]:
@@ -857,6 +891,7 @@ async def pause(seconds: float, job) -> None:
 
 async def call_llm(messages: list, order: list[str], job=None, tools: bool = True):
     errors = []
+    temporary = False
     bad = set()  # providers with a bad key
     now = time.time()
     ready = [k for k in order if COOLDOWN.get(k, 0) < now] or order
@@ -890,6 +925,7 @@ async def call_llm(messages: list, order: list[str], job=None, tools: bool = Tru
             log.info("ai %s: HTTP %s in %.1fs", label, r.status_code, time.time() - t)
             if r.status_code != 200:
                 errors.append(f"{label}: {r.status_code} {r.text[:200]}")
+                temporary = temporary or r.status_code in (402, 408, 429) or r.status_code >= 500
                 if r.status_code == 401:
                     bad.add(prov)
                 if r.status_code in (401, 402, 403, 404, 429) or r.status_code >= 500:
@@ -903,8 +939,36 @@ async def call_llm(messages: list, order: list[str], job=None, tools: bool = Tru
         except Exception as e:
             log.warning("ai %s: %s after %.1fs", label, type(e).__name__, time.time() - t)
             errors.append(f"{label}: {type(e).__name__} {e}")
+            temporary = True
             COOLDOWN[key] = time.time() + 60
-    raise LLMError("\n\n".join(errors[:3]) or "No models available")
+    err = LLMError("\n\n".join(errors[:3]) or "No models available")
+    err.temporary = temporary
+    raise err
+
+
+async def call_llm_patiently(messages: list, order: list[str], job: "Job"):
+    """Like call_llm, but waits for a used-up limit or an outage to end instead of giving up the job."""
+    end = time.time() + AI_WAIT_HOURS * 3600
+    wait, step = 30, None
+    while True:
+        try:
+            answer = await call_llm(messages, order, job)
+            if step:
+                step[0], job.waiting = "✅", False
+            return answer
+        except LLMError as e:
+            if not e.temporary or time.time() + wait > end:
+                job.waiting = False
+                raise
+            log.warning("AI not available, trying again in %ds: %s", wait, str(e)[:200])
+            if not step:
+                step = ["⏳", ""]
+                job.steps.append(step)
+            step[1] = f"AI limit reached or AI is down, I'll continue by myself ({str(e)[:120]})"
+            job.waiting, job.detail = True, "Waiting for the AI"
+            await asyncio.sleep(wait)
+            job.detail = "Thinking"
+            wait = min(wait * 2, 900)
 
 
 VERBS = {"create_file": "Writing", "edit_file": "Editing", "read_file": "Reading", "send_file": "Sending",
@@ -967,6 +1031,8 @@ def is_heavy(name: str, args: dict) -> bool:
 
 async def save_progress(bot, chat_id: int, job: Job) -> None:
     """Before heavy work: if the server dies, the files and what was being done are not lost."""
+    if chat_id in BUSY and time.time() - BUSY[chat_id].get("since", 0) > 600:
+        BUSY[chat_id]["restarts"] = 0  # it ran well for a while, so the job itself does not crash the server
     if bot and chat_id in BUSY and time.time() - BACKUP_TIME.get(chat_id, 0) >= SAVE_EVERY:
         BUSY[chat_id]["steps"] = job.summary()
         BACKUP_TIME[chat_id] = time.time()
@@ -1007,6 +1073,7 @@ async def run_agent(chat_id: int, user_text: str, job: Job, outbox: list, bot=No
     start = list(messages)
     final = ""
     rounds = 1
+    give_ups = 0
     fixer = Fixer()
     tried_fixing = False
     steps = 0
@@ -1023,7 +1090,7 @@ async def run_agent(chat_id: int, user_text: str, job: Job, outbox: list, bot=No
             await save_progress(bot, chat_id, job)
         steps += 1
         compact(messages)
-        msg, used = await call_llm(messages, order, job)
+        msg, used = await call_llm_patiently(messages, order, job)
         order = [used] + [m for m in order if m != used]  # stick with the model that works
         calls = msg.get("tool_calls")
         if not calls:
@@ -1031,6 +1098,12 @@ async def run_agent(chat_id: int, user_text: str, job: Job, outbox: list, bot=No
             push = fixer.push_on()
             if push:
                 messages += [{"role": "assistant", "content": final or "(no text)"}, {"role": "user", "content": push}]
+                continue
+            if fixer.failing and give_ups < MAX_GIVE_UPS:
+                give_ups += 1
+                fixer.nudges = 0
+                messages = await next_round(start, messages + [{"role": "assistant", "content": final or "(no text)"}], order, job)
+                job.steps.append(["🔄", "The build still fails, trying again with a fresh view"])
                 continue
             break
         messages.append({"role": "assistant", "content": msg.get("content") or "", "tool_calls": calls})
@@ -1185,7 +1258,7 @@ def unpack_backup(chat_id: int, src) -> dict:
                 refetch = state.get("refetch", {})
                 busy = state.get("busy")
                 if busy:
-                    INTERRUPTED[chat_id] = busy["text"]
+                    INTERRUPTED[chat_id] = busy
                     HISTORY[chat_id] = trim_history(HISTORY[chat_id] + [
                         {"role": "user", "content": busy["text"] + busy.get("steps", "")},
                         {"role": "assistant", "content": "(The server restarted before this job was finished. The files are as they "
@@ -1492,19 +1565,43 @@ async def handle_request(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: s
     async with lock:
         await react(ctx.bot, chat_id, msg.message_id, "👀")
         await ensure_restored(ctx.bot, chat_id)
+        INTERRUPTED.pop(chat_id, None)
         ok = await do_request(ctx.bot, chat_id, await reply_context(ctx.bot, chat_id, msg) + text, msg.message_id)
         await react(ctx.bot, chat_id, msg.message_id, "👍" if ok else "👎")
         await backup(ctx.bot, chat_id)
 
 
-async def do_request(bot, chat_id: int, text: str, message_id: int) -> bool:
+async def resume(bot, chat_id: int, busy: dict) -> None:
+    """Goes on with a job that a restart cut off. The caller holds the chat's lock."""
+    text, mid = busy["text"], busy.get("message") or 0
+    log.info("resuming the interrupted job, restart %d", busy["restarts"])
+    ask = ("[Automatic] The server restarted during the job below. Continue it from where your notes and steps say you were, until it "
+           "is finished. Look at the workspace first, don't start over. The last command may have used too much memory: don't "
+           "run it again the same way" + (", compile with build_on_github" if GITHUB_ON else "") + f".\nThe job: {text}")
+    ok = await do_request(bot, chat_id, ask, mid, {"text": text, "message": mid, "restarts": busy["restarts"]})
+    await react(bot, chat_id, mid, "👍" if ok else "👎")
+    await backup(bot, chat_id)
+
+
+async def do_request(bot, chat_id: int, text: str, message_id: int, busy: dict | None = None) -> bool:
     job = JOBS[str(chat_id)] = Job()
     shown = {"id": None}
+
+    async def stay_awake():
+        """Free servers are put to sleep after 15 minutes without a visitor, also in the middle of a job."""
+        url = os.environ.get("RENDER_EXTERNAL_URL")
+        while url:
+            await asyncio.sleep(300)
+            try:
+                await HTTP.get(url, timeout=20)
+            except Exception as e:
+                log.warning("could not visit myself: %s", type(e).__name__)
 
     async def typing():
         while True:
             try:
-                await bot.send_chat_action(chat_id, ChatAction.TYPING)
+                if not job.waiting:
+                    await bot.send_chat_action(chat_id, ChatAction.TYPING)
             except Exception:
                 pass
             await asyncio.sleep(4.5)
@@ -1527,7 +1624,7 @@ async def do_request(bot, chat_id: int, text: str, message_id: int) -> bool:
                     pause = int(getattr(e.retry_after, "total_seconds", lambda: e.retry_after)()) + 1
                 except Exception:
                     pass
-            await asyncio.sleep(pause)
+            await asyncio.sleep(max(pause, 60) if job.waiting else pause)
 
     uploads = UPLOADS.pop(chat_id, [])
     if uploads:
@@ -1536,15 +1633,19 @@ async def do_request(bot, chat_id: int, text: str, message_id: int) -> bool:
     started = time.time()
     typer = asyncio.create_task(typing())
     updates = asyncio.create_task(live())
-    BUSY[chat_id] = {"text": text}
+    awake = asyncio.create_task(stay_awake())
+    BUSY[chat_id] = {"text": text, "message": message_id, "restarts": 0, **(busy or {}), "since": time.time()}
     BACKUP_TIME.pop(chat_id, None)
+    if busy:  # count this restart now, the next crash may come before anything else is saved
+        await save_progress(bot, chat_id, job)
     task = TASKS[chat_id] = asyncio.create_task(run_agent(chat_id, text, job, files, bot))
     try:
         await asyncio.wait({task})
     finally:
         typer.cancel()
         updates.cancel()
-        await asyncio.gather(typer, updates, return_exceptions=True)
+        awake.cancel()
+        await asyncio.gather(typer, updates, awake, return_exceptions=True)
         TASKS.pop(chat_id, None)
         JOBS.pop(str(chat_id), None)
         BUSY.pop(chat_id, None)
@@ -1674,26 +1775,53 @@ async def post_init(app):
         BotCommand("help", "Help"),
     ])
     # In the background: the web port must open at once, or the host thinks the start failed.
-    _greeting["task"] = asyncio.create_task(greet(app.bot))
+    _greeting["task"] = asyncio.create_task(greet_all(app.bot))
 
 
 _greeting: dict = {"task": None}
 
 
-async def greet(bot) -> None:
-    """Brings the files back and tells the users that the bot is awake."""
-    for uid in ALLOWED:
-        try:
-            async with chat_lock(uid):
-                await ensure_restored(bot, uid)
-            text = "🟢 Server is awake, I'm ready."
-            cut = INTERRUPTED.pop(uid, None)
-            if cut:
-                text = ("⚠️ The server restarted while I was working on:\n"
-                        f"“{clip(cut, 300)}”\n\nYour files were saved. Say \"continue\" and I'll pick it up again.")
-            await bot.send_message(uid, text, reply_markup=MENU)
-        except Exception as e:
-            log.warning("could not tell %s that the bot is awake: %s", uid, e)
+def memory_check() -> None:
+    """Set MEM_CHECK=1 to see in the log whether the memory limit works on this server. Uses 300MB at most."""
+    global MEM_LIMIT_MB
+    before, MEM_LIMIT_MB = MEM_LIMIT_MB, 250
+    code = "import time\nx = []\nfor _ in range(60): x.append(b'x' * 5_000_000); time.sleep(.1)\ntime.sleep(3); print('NOT STOPPED')"
+    try:
+        out = run_proc([sys.executable, "-c", code], workspace(0), shell=False,
+                       watch=lambda _: log.info("memory check: %s", memory_report()))[1]
+        log.info("memory check: %s", "OK, the limit works" if out.startswith("MEMORY LIMIT") else "FAILED " + out[-200:])
+    finally:
+        MEM_LIMIT_MB = before
+
+
+async def greet_all(bot) -> None:
+    if os.path.isdir("/proc/self"):
+        log.info("memory: %s", memory_report())
+        if os.environ.get("MEM_CHECK"):
+            await asyncio.to_thread(memory_check)
+    await asyncio.gather(*(greet(bot, uid) for uid in ALLOWED))
+
+
+async def greet(bot, uid: int) -> None:
+    """Brings the files back, tells the user that the bot is awake and goes on with an interrupted job."""
+    try:
+        async with chat_lock(uid):
+            await ensure_restored(bot, uid)
+            busy = INTERRUPTED.pop(uid, None)
+            if not busy:
+                await bot.send_message(uid, "🟢 Server is awake, I'm ready.", reply_markup=MENU)
+                return
+            busy["restarts"] = busy.get("restarts", 0) + 1
+            job = f"“{clip(busy['text'], 300)}”"
+            if busy["restarts"] > MAX_RESTARTS:
+                await bot.send_message(uid, f"⚠️ This job made the server restart {busy['restarts']} times in a row, so I paused it:\n{job}\n\n"
+                                            "Your files are saved. Say \"continue\" to try again.", reply_markup=MENU)
+                await backup(bot, uid)  # forget it, or the next start would count on
+                return
+            await bot.send_message(uid, f"🔄 The server restarted. I'm continuing by myself with:\n{job}", reply_markup=STOP)
+            await resume(bot, uid, busy)
+    except Exception as e:
+        log.warning("greeting or resuming for %s failed: %s: %s", uid, type(e).__name__, e)
 
 
 async def post_stop(app):

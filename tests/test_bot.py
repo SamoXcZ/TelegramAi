@@ -65,8 +65,9 @@ def restart():
 
 
 @pytest.fixture(autouse=True)
-def clean():
+def clean(monkeypatch):
     restart()
+    monkeypatch.setattr(bot, "AI_WAIT_HOURS", 0); monkeypatch.setattr(bot, "MAX_GIVE_UPS", 0)
 
 
 def ai(monkeypatch, handler):
@@ -403,8 +404,9 @@ def test_crash_during_a_job_is_reported_and_remembered(monkeypatch):
         restart(); b2 = FakeBot(pinned(data)); b2.set_my_commands = cmds
         asyncio.run(start(b2))
         assert (bot.workspace(CHAT) / "a.x").read_text() == "code"
-        assert ("restarted while" in b2.texts[0] and "build it" in b2.texts[0]) == crashed
-        assert ("server restarted" in bot.HISTORY[CHAT][-1]["content"]) == crashed
+        assert ("continuing by myself" in b2.texts[0] and "build it" in b2.texts[0]) == crashed
+        assert ("ok" in b2.texts) == crashed         # the job was finished without the user
+        assert not bot.BUSY and not bot.INTERRUPTED
 
 
 @pytest.mark.skipif(not Path("/proc/self/status").exists(), reason="needs Linux")
@@ -430,6 +432,43 @@ def test_failing_build_is_not_given_up(monkeypatch):
     assert "Automatic check" in seen[2][1]["messages"][-1]["content"]
     assert "came back 2 times" in seen[3][1]["messages"][-1]["content"]
     assert "works" in b.texts and not any("still fails" in t for t in b.texts)
+
+
+def test_job_that_keeps_crashing_the_server_is_paused(monkeypatch):
+    seen = ai(monkeypatch, lambda n, b: say("ok"))
+    async def cmds(x): pass
+    def boot(restarts):
+        restart()
+        bot.BUSY[CHAT] = {"text": "bad job", "message": 9, "restarts": restarts}
+        out = io.BytesIO(); bot.make_backup(CHAT, out); restart()
+        b = FakeBot(pinned(out.getvalue())); b.set_my_commands = cmds; saves = []
+        real = bot.make_backup
+        def spy(chat, dest): saves.append(json.loads(json.dumps(bot.BUSY.get(chat)))); return real(chat, dest)
+        monkeypatch.setattr(bot, "make_backup", spy); asyncio.run(start(b)); monkeypatch.setattr(bot, "make_backup", real)
+        return b, saves
+    b, saves = boot(0)
+    assert "ok" in b.texts and saves[0]["restarts"] == 1 and saves[0]["text"] == "bad job" and saves[-1] is None
+    n = len(seen); b, saves = boot(bot.MAX_RESTARTS)
+    assert "paused" in b.texts[0] and len(seen) == n and saves == [None]
+
+
+def test_used_up_limit_is_waited_for(monkeypatch):
+    monkeypatch.setattr(bot, "AI_WAIT_HOURS", 1); monkeypatch.setattr(bot, "API_RPM", 0)
+    real, waits = asyncio.sleep, []
+    async def quick(s): waits.append(s); await real(0.001)
+    monkeypatch.setattr(bot.asyncio, "sleep", quick)
+    seen = ai(monkeypatch, lambda n, b: httpx.Response(402, text="insufficient_quota") if n < 7 else say("finished"))
+    b = FakeBot(); u, c, _ = update(b, text="go"); asyncio.run(bot.on_text(u, c))
+    assert "finished" in b.texts and {30, 60} <= set(waits)
+    seen = ai(monkeypatch, lambda n, b: httpx.Response(401, text="bad key"))
+    b = FakeBot(); u, c, _ = update(b, text="go"); asyncio.run(bot.on_text(u, c))
+    assert any("AI error" in t for t in b.texts)    # waiting would not help here
+
+
+def test_memory_is_read_without_rssanon(monkeypatch, tmp_path):
+    monkeypatch.setattr(bot, "Path", lambda *a: tmp_path / "status")
+    (tmp_path / "status").write_text("Name:\tx\nVmRSS:\t  2048 kB\n")
+    assert bot.used_memory("1") == 2 * bot.MB
 
 
 def long_job(monkeypatch, end_at):
