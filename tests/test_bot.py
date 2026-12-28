@@ -1,0 +1,265 @@
+"""Offline tests: fake AI API, fake Telegram, real workspace and commands."""
+import asyncio, io, json, os, shutil, sys, tempfile, time, zipfile
+from pathlib import Path
+from types import SimpleNamespace as NS
+
+import httpx
+import pytest
+
+os.environ.update(BOT_TOKEN="1:test", ALLOWED_USERS="42", API_KEY="secret-key", API_MODEL="m1,m2",
+                  API_BASE_URL="https://ai.test/v1/chat/completions", WORKSPACE_DIR=tempfile.mkdtemp())
+for k in ("GROQ_API_KEY", "CEREBRAS_API_KEY", "OPENROUTER_KEY"):
+    os.environ.pop(k, None)
+os.chmod(os.environ["WORKSPACE_DIR"], 0o755)
+sys.path.insert(0, str(Path(__file__).parents[1]))
+import bot  # noqa: E402
+
+CHAT = 42
+TWEAK = {
+    "Makefile": "TARGET := iphone:clang:16.5:14.0\nARCHS = arm64\nINSTALL_TARGET_PROCESSES = SpringBoard\n"
+                "include $(THEOS)/makefiles/common.mk\nTWEAK_NAME = CITest\nCITest_FILES = Tweak.x\n"
+                "CITest_CFLAGS = -fobjc-arc\ninclude $(THEOS_MAKE_PATH)/tweak.mk\n",
+    "Tweak.x": "#import <UIKit/UIKit.h>\n%hook SpringBoard\n- (void)applicationDidFinishLaunching:(id)app {\n"
+               "\t%orig;\n\tNSLog(@\"[CITest] loaded\");\n}\n%end\n",
+    "CITest.plist": "{ Filter = { Bundles = ( \"com.apple.springboard\" ); }; }\n",
+    "control": "Package: com.example.citest\nName: CITest\nVersion: 0.0.1\nArchitecture: iphoneos-arm\n"
+               "Description: test\nMaintainer: test\nAuthor: test\nSection: Tweaks\nDepends: mobilesubstrate\n",
+}
+
+
+class FakeBot:
+    id = 7
+
+    def __init__(self, pinned=None):
+        self.pinned, self.texts, self.docs, self.mid = pinned, [], {}, 100
+
+    async def send_message(self, chat, text, **k):
+        self.mid += 1; self.texts.append(text); return NS(message_id=self.mid)
+    async def edit_message_text(self, *a, **k): pass
+    async def delete_message(self, *a): pass
+    async def send_chat_action(self, *a): pass
+    async def send_document(self, chat, f, filename=None, **k):
+        self.mid += 1; self.docs[self.mid] = (filename, f if isinstance(f, bytes) else f.read())
+        return NS(message_id=self.mid)
+    async def edit_message_media(self, media, chat, mid):
+        self.docs[mid] = (bot.BACKUP_NAME, media.media.input_file_content)
+    async def pin_chat_message(self, chat, mid, **k): self.pin = mid
+    async def get_chat(self, chat): return NS(pinned_message=self.pinned)
+
+
+def pinned(data, fail=False):
+    async def dl(out):
+        if fail: raise OSError("network")
+        out.write(data)
+    async def get_file(): return NS(download_to_memory=dl)
+    return NS(document=NS(file_name=bot.BACKUP_NAME, get_file=get_file), from_user=NS(id=7), message_id=55)
+
+
+def restart():
+    for d in (bot.HISTORY, bot.CHAT_MODEL, bot.LOCKS, bot.TASKS, bot.UPLOADS, bot.COOLDOWN, bot.RESTORED,
+              bot.BACKUP_MSG, bot.BACKUP_SIG, bot.SOURCES):
+        d.clear()
+    shutil.rmtree(bot.workspace(CHAT))
+
+
+@pytest.fixture(autouse=True)
+def clean():
+    restart()
+
+
+def ai(monkeypatch, handler):
+    seen = []
+    def h(req):
+        seen.append((req, json.loads(req.content)))
+        return handler(len(seen), seen[-1][1])
+    monkeypatch.setattr(bot, "HTTP", httpx.AsyncClient(transport=httpx.MockTransport(h)))
+    return seen
+
+
+def say(text): return httpx.Response(200, json={"choices": [{"message": {"content": text}}]})
+def call(*calls):
+    return httpx.Response(200, json={"choices": [{"message": {"content": None, "tool_calls": [
+        {"id": f"c{i}", "type": "function", "function": {"name": n, "arguments": json.dumps(a)}}
+        for i, (n, a) in enumerate(calls)]}}]})
+
+
+def update(b, **msg):
+    replies = []
+    async def reply_text(t, **k): replies.append(t)
+    m = NS(**{**dict(document=None, video=None, audio=None, voice=None, photo=(), caption=None, text=None,
+                     message_id=9), **msg}, reply_text=reply_text)
+    return NS(message=m, effective_message=m, effective_user=NS(id=CHAT), effective_chat=NS(id=CHAT)), NS(bot=b), replies
+
+
+def test_request_goes_to_custom_api_and_file_is_sent(monkeypatch):
+    seen = ai(monkeypatch, lambda n, body: call(("create_file", {"name": "a.txt", "content": "hi"}),
+                                                ("send_file", {"name": "a.txt"})) if n == 1 else say("done"))
+    b = FakeBot(); u, c, _ = update(b, text="make a.txt")
+    asyncio.run(bot.on_text(u, c))
+    assert str(seen[0][0].url) == "https://ai.test/v1/chat/completions"
+    assert seen[0][0].headers["authorization"] == "Bearer secret-key" and seen[0][1]["model"] == "m1"
+    assert "done" in b.texts and ("a.txt", b"hi") in b.docs.values()
+
+
+def test_fallback_then_failed_model_is_skipped(monkeypatch):
+    seen = ai(monkeypatch, lambda n, body: httpx.Response(429, text="slow") if body["model"] == "m1" else say("ok"))
+    async def go():
+        for _ in range(2):
+            await bot.call_llm([], ["api|m1", "api|m2"])
+    asyncio.run(go())
+    assert [s[1]["model"] for s in seen] == ["m1", "m2", "m2"]
+
+
+def test_strangers_are_refused(monkeypatch):
+    seen = ai(monkeypatch, lambda n, b: say("no"))
+    u, c, replies = update(FakeBot(), text="hi"); u.effective_user.id = 666
+    asyncio.run(bot.on_text(u, c)); asyncio.run(bot.on_file(u, c))
+    assert not seen and all("Not authorized" in r for r in replies)
+
+
+def test_upload_without_caption_is_saved_and_used_next(monkeypatch):
+    seen = ai(monkeypatch, lambda n, b: say("ok"))
+    async def dl(p): Path(p).write_bytes(b"\0bin")
+    async def get_file(): return NS(download_to_drive=dl)
+    b = FakeBot()
+    u, c, replies = update(b, document=NS(file_size=4, file_name="../x.dylib", get_file=get_file))
+    asyncio.run(bot.on_file(u, c))
+    assert not seen and "Saved" in replies[0]
+    bot.LOCKS.clear()
+    u, c, _ = update(b, text="analyze it"); asyncio.run(bot.on_text(u, c))
+    assert "x.dylib" in seen[0][1]["messages"][-1]["content"]
+    assert len(list(bot.workspace(CHAT).iterdir())) == 1
+
+
+def test_files_and_memory_survive_restart(monkeypatch):
+    ai(monkeypatch, lambda n, b: call(("create_file", {"name": "src/k.txt", "content": "keep"})) if n == 1 else say("ok"))
+    b = FakeBot(); u, c, _ = update(b, text="save"); asyncio.run(bot.on_text(u, c))
+    data = b.docs[b.pin][1]
+    restart()
+    b2 = FakeBot(pinned(data)); asyncio.run(bot.ensure_restored(b2, CHAT))
+    assert (bot.workspace(CHAT) / "src/k.txt").read_text() == "keep"
+    assert bot.HISTORY[CHAT][0]["content"] == "save" and bot.BACKUP_MSG[CHAT] == 55
+
+
+def test_failed_restore_never_overwrites_the_old_backup():
+    b = FakeBot(pinned(b"", fail=True))
+    async def go():
+        await bot.ensure_restored(b, CHAT); await bot.backup(b, CHAT)
+    asyncio.run(go())
+    assert "couldn't restore" in b.texts[0] and 55 not in b.docs and bot.BACKUP_MSG[CHAT] != 55
+
+
+def test_backup_stays_below_telegram_limit(monkeypatch):
+    monkeypatch.setattr(bot, "BACKUP_MAX", 5000)
+    ws = bot.workspace(CHAT)
+    (ws / "big").write_bytes(os.urandom(9000)); (ws / "small").write_bytes(b"x")
+    out = io.BytesIO(); _, left = bot.make_backup(CHAT, out)
+    assert left == 1 and set(zipfile.ZipFile(out).namelist()) == {bot.STATE_NAME, "small"}
+
+
+class FakeBig:
+    """Stands in for the Telethon client."""
+    def __init__(self, data, size=None): self.data, self.size, self.sent = data, size or len(data), []
+    async def get_messages(self, chat, ids): self.asked = ids; return NS(file=NS(size=self.size))
+    async def download_media(self, msg, file): file.write(self.data)
+    async def send_file(self, chat, path, **k): self.sent.append(Path(path).name)
+
+
+def big(monkeypatch, client):
+    async def get(): return client
+    monkeypatch.setattr(bot, "big_client", get)
+    monkeypatch.setattr(bot, "BIG_FILES", True); monkeypatch.setattr(bot, "MAX_IN", 2000 * bot.MB)
+
+
+def big_upload(b, size=30):
+    return update(b, document=NS(file_size=size * bot.MB, file_name="big.ipa", get_file=None))
+
+
+def test_big_upload_and_return_after_restart(monkeypatch):
+    client = FakeBig(b"x" * 9000); big(monkeypatch, client); monkeypatch.setattr(bot, "BACKUP_MAX", 5000)
+    b = FakeBot(); u, c, replies = big_upload(b); asyncio.run(bot.on_file(u, c))
+    assert "Saved" in replies[-1] and (bot.workspace(CHAT) / "big.ipa").stat().st_size == 9000
+    data = b.docs[b.pin][1]; restart(); client.asked = None
+    asyncio.run(bot.ensure_restored(FakeBot(pinned(data)), CHAT))
+    assert client.asked == 9 and (bot.workspace(CHAT) / "big.ipa").stat().st_size == 9000
+
+
+def test_incomplete_big_download_is_reported(monkeypatch):
+    big(monkeypatch, FakeBig(b"x", size=5))
+    u, c, replies = big_upload(FakeBot()); asyncio.run(bot.on_file(u, c))
+    assert "Couldn't download" in replies[-1] and not (bot.workspace(CHAT) / "big.ipa").exists()
+
+
+def test_big_upload_without_setup_explains():
+    u, c, replies = big_upload(FakeBot()); asyncio.run(bot.on_file(u, c))
+    assert "TG_API_ID" in replies[0]
+
+
+def test_big_file_is_sent_directly(monkeypatch):
+    client = FakeBig(b""); big(monkeypatch, client); b = FakeBot()
+    p = bot.workspace(CHAT) / "out.ipa"
+    with open(p, "wb") as f: f.truncate(60 * bot.MB)
+    asyncio.run(bot.send_path(b, CHAT, p))
+    assert client.sent == ["out.ipa"] and not b.docs
+
+
+def test_wake_message_on_start_and_command():
+    b = FakeBot()
+    async def cmds(x): pass
+    b.set_my_commands = cmds
+    asyncio.run(bot.post_init(NS(bot=b)))
+    assert "awake" in b.texts[0]
+    u, c, replies = update(b, text="/wake"); asyncio.run(bot.cmd_wake(u, c))
+    assert "awake" in replies[0]
+
+
+def test_paths_and_symlinks_cannot_leave_workspace():
+    ws = bot.workspace(CHAT); target = Path(tempfile.mkdtemp()) / "t"; target.write_text("safe")
+    (ws / ".run.py").symlink_to(target)
+    assert "outside" in bot.exec_tool("run_python", {"code": "1"}, ws, [])
+    assert "outside" in bot.exec_tool("create_file", {"name": "../../e", "content": ""}, ws, [])
+    assert "outside" in bot.exec_tool("build_tweak", {"project": "p", "files": {"../e": ""}}, ws, [])
+    assert target.read_text() == "safe"
+
+
+def test_edit_and_read():
+    ws = bot.workspace(CHAT); bot.write_text(ws, "f", "one two" + "x" * 13000)
+    assert "Edited" in bot.exec_tool("edit_file", {"name": "f", "old": "two", "new": "2"}, ws, [])
+    assert "0 times" in bot.exec_tool("edit_file", {"name": "f", "old": "zz", "new": ""}, ws, [])
+    assert "offset 12000" in bot.exec_tool("read_file", {"name": "f"}, ws, [])
+
+
+def test_commands_get_no_secrets_and_big_output_is_cut():
+    ws = bot.workspace(CHAT)
+    env = bot.exec_tool("run_shell", {"command": "env; cat /proc/$PPID/environ 2>&1"}, ws, [])
+    assert "secret-key" not in env and "BOT_TOKEN" not in env
+    out = bot.exec_tool("run_shell", {"command": "seq 1 200000; echo THE_END"}, ws, [])
+    assert "THE_END" in out and len(out) < 10000
+
+
+def test_timeout_kills_command(monkeypatch):
+    monkeypatch.setattr(bot, "RUN_TIMEOUT", 1); t = time.time()
+    assert "timed out" in bot.exec_tool("run_shell", {"command": "sleep 30"}, bot.workspace(CHAT), [])
+    assert time.time() - t < 5
+
+
+def test_stop_ends_running_command(monkeypatch):
+    ai(monkeypatch, lambda n, b: call(("run_shell", {"command": "sleep 30"})))
+    b = FakeBot(); u, c, _ = update(b, text="go")
+    async def go():
+        job = asyncio.create_task(bot.on_text(u, c))
+        while not bot.PROCS.get(str(CHAT)): await asyncio.sleep(.05)
+        await bot.cmd_stop(u, c); await job
+    t = time.time(); asyncio.run(go())
+    assert "🛑 Stopped." in b.texts and time.time() - t < 5 and not bot.PROCS[str(CHAT)]
+
+
+@pytest.mark.skipif(not Path(bot.THEOS, "makefiles").is_dir(), reason="needs Theos")
+@pytest.mark.parametrize("scheme", ["rootless", "rootful"])
+def test_builds_a_real_tweak(scheme):
+    ws, outbox = bot.workspace(CHAT), []
+    r = bot.exec_tool("build_tweak", {"project": "CITest", "files": TWEAK, "scheme": scheme}, ws, outbox)
+    assert r.startswith("BUILD OK"), r
+    assert len(outbox) == 1 and outbox[0].stat().st_size > 500
+    r = bot.exec_tool("build_tweak", {"project": "CITest", "files": {"Tweak.x": "%hook Broken\n- (void)a { oops }\n%end\n"}}, ws, outbox)
+    assert r.startswith("BUILD FAILED") and "oops" in r and len(outbox) == 1

@@ -1,62 +1,50 @@
-# Telegram AI Agent (free, with workspace)
+# Telegram AI agent with Theos
 
-A Telegram bot that uses free OpenRouter models and can create and send files,
-run Python/shell, search the web and read pages. Only you can use it.
+A private Telegram bot with its own workspace. It saves the files you send, writes code, runs Python and shell
+commands, builds Theos tweaks (.deb), inspects iOS binaries and searches the web. Only `ALLOWED_USERS` can use it.
 
-## 1. Get your keys (do this first)
+## Deploy on Render
 
-1. Telegram: message @BotFather -> /newbot (or /revoke for a new token). Copy the token.
-2. OpenRouter: openrouter.ai/keys -> create a NEW key.
-3. OpenRouter: openrouter.ai/settings/privacy -> turn ON the option that allows free
-   models (the one about free endpoints that may train on inputs). Without it free models return errors.
-4. Telegram: message @userinfobot and copy your numeric ID (e.g. 123456789).
+It must run as a **Docker** service (Theos cannot be installed on Render's Python runtime).
 
-Never paste keys in chats or commit them to GitHub. They go into Render as environment variables.
+1. Render -> New -> Blueprint -> pick this repository (it reads `render.yaml`).
+   Or: New -> Web Service -> Language: Docker.
+2. Fill in the environment variables:
 
-## 2. Upload to GitHub
+| Variable | Value |
+|---|---|
+| `BOT_TOKEN` | token from @BotFather |
+| `ALLOWED_USERS` | your numeric Telegram ID (separate several with commas) |
+| `API_KEY` | your AI API key |
+| `API_BASE_URL` | the API's OpenAI-compatible address, usually ending in `/v1` |
+| `API_MODEL` | model name(s), separated by commas. The first is used, the others are fallbacks |
+| `TG_API_ID`, `TG_API_HASH` | optional, from https://my.telegram.org -> API development tools. Allows files up to 2GB |
 
-1. Create a free GitHub account, then a new repository (can be private).
-2. Add file -> Upload files -> upload bot.py, requirements.txt, README.md (all at the top level, not in a folder).
-3. Commit.
+Optional fallbacks: `GROQ_API_KEY`, `CEREBRAS_API_KEY`, `OPENROUTER_KEY`.
+The model must support tool calling, otherwise the bot can only chat.
 
-## 3. Deploy on Render (free)
+3. Suspend the old Python service. Two services with the same bot token fight over the webhook.
 
-1. render.com -> sign up with GitHub.
-2. New -> Web Service -> pick your repository.
-3. Settings:
-   - Runtime: Python 3
-   - Build Command: pip install -r requirements.txt
-   - Start Command: python bot.py
-   - Instance type: Free
-4. Environment variables (Add):
-   - BOT_TOKEN = your Telegram token
-   - OPENROUTER_KEY = your OpenRouter key
-   - ALLOWED_USERS = your Telegram ID (several IDs: separate with commas)
-   - PYTHON_VERSION = 3.12.3
-5. Create Web Service. After the build, the logs should say "Starting webhook mode".
-6. Message your bot: /start
+Never put keys in this repository. They only belong in Render's environment variables.
 
-The bot sets its own webhook using Render's URL, so no extra setup is needed.
+## Good to know
 
-## Notes
-
-- Free Render sleeps after ~15 min idle. The first reply after a break can take up to a minute.
-  Telegram retries the message, so it still gets answered.
-- Files in the workspace are temporary and disappear when Render restarts the service.
-  Ask the bot to send files to you in Telegram.
-- If the bot says "Not authorized", it shows your Telegram ID. Put that in ALLOWED_USERS and redeploy.
-- Run on your own PC instead: install Python, run `pip install -r requirements.txt`, set the
-  BOT_TOKEN, OPENROUTER_KEY and ALLOWED_USERS environment variables, then `python bot.py`.
-  Without a public URL it uses polling mode automatically.
+- The workspace and memory are backed up to one pinned file in your chat and restored after a restart.
+  Keep it pinned. The limit is about 20MB; newest files go first and the bot warns you if something doesn't fit.
+- Without `TG_API_ID` and `TG_API_HASH`, Telegram limits the bot to receiving 20MB and sending 50MB.
+- Free Render servers sleep when idle. Send /wake (or any message): the bot says when it is awake. They have little memory, so
+  very large binaries may fail to analyze.
+- The bot can compile tweaks but cannot run iOS code. Test on your own device.
 
 ## Safety
 
-run_python and run_shell run real commands on the server. This is not a hardened sandbox.
-That is why only ALLOWED_USERS can use the bot. Keep that list to yourself and trusted people.
-The bot and API keys are not passed to code the bot runs, but never run this open to the public.
+The AI runs real commands on the server. In Docker they run as a separate user that cannot read the bot's keys,
+but this is not a hardened sandbox. Only add people you trust to `ALLOWED_USERS`.
 
 ## Commands
 
-/start /help /new /model /files /getfile name /wipe
+/start /help /wake /new /stop /model /files /getfile name /wipe
 
-You can also send the bot a file (with a caption saying what to do) and it will work with it.
+## Tests
+
+`pip install -r requirements.txt pytest && python -m pytest tests`

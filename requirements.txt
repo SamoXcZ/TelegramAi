@@ -4,3 +4,5 @@ requests
 openpyxl
 python-docx
 fpdf2
+telethon>=1.36,<2
+cryptg

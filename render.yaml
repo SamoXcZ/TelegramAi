@@ -1,0 +1,20 @@
+services:
+  - type: web
+    name: telegram-ai-theos
+    runtime: docker
+    plan: free
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: ALLOWED_USERS
+        sync: false
+      - key: API_KEY
+        sync: false
+      - key: API_BASE_URL
+        sync: false
+      - key: API_MODEL
+        sync: false
+      - key: TG_API_ID
+        sync: false
+      - key: TG_API_HASH
+        sync: false

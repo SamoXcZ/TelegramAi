@@ -1,0 +1,21 @@
+name: Docker image
+on: [push]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t bot .
+      - name: Check the tools as the restricted user
+        run: |
+          docker run --rm -u agent bot sh -ec '
+            ipsw version; r2 -v; ldid 2>&1 | head -3; fakeroot true
+            python -c "import lief, capstone, requests, openpyxl, docx, fpdf, telethon, cryptg"'
+      - name: Tests + real tweak build with the memory of a free Render server
+        run: |
+          docker run --rm -m 512m --memory-swap 512m -v "$PWD/tests:/app/tests:ro" bot sh -ec '
+            pip install -q pytest; python -m pytest -q -p no:cacheprovider tests'
+      - run: docker image ls bot
