@@ -20,6 +20,8 @@ It must run as a **Docker** service (Theos cannot be installed on Render's Pytho
 | `API_MODEL` | model name(s), separated by commas. The first is used, the others are fallbacks |
 | `TG_API_ID`, `TG_API_HASH` | optional, from https://my.telegram.org -> API development tools. Allows files up to 2GB |
 
+`API_RPM` is how many requests per minute your API allows (default 10, 0 = no limit). The bot waits when it is reached.
+
 Optional fallbacks: `GROQ_API_KEY`, `CEREBRAS_API_KEY`, `OPENROUTER_KEY`.
 The model must support tool calling, otherwise the bot can only chat.
 

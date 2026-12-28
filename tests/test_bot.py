@@ -57,6 +57,7 @@ def pinned(data, fail=False):
 
 
 def restart():
+    bot.API_CALLS.clear()
     for d in (bot.HISTORY, bot.CHAT_MODEL, bot.LOCKS, bot.TASKS, bot.UPLOADS, bot.COOLDOWN, bot.RESTORED,
               bot.BACKUP_MSG, bot.BACKUP_SIG, bot.SOURCES):
         d.clear()
@@ -117,6 +118,20 @@ def test_waits_when_api_allows_one_request(monkeypatch):
     seen = ai(monkeypatch, lambda n, b: httpx.Response(429, text="concurrency_limit") if n < 3 else say("ok"))
     msg, used = asyncio.run(bot.call_llm([], ["api|m1", "api|m2"]))
     assert msg["content"] == "ok" and used == "api|m1" and len(seen) == 3
+
+
+def test_per_minute_limit_waits_instead_of_failing(monkeypatch):
+    slept = []
+    async def fast(t): slept.append(t)
+    monkeypatch.setattr(bot.asyncio, "sleep", fast)
+    seen = ai(monkeypatch, lambda n, b: httpx.Response(429, text='{"code":"rate_limited"}') if n == 1 else say("ok"))
+    job = bot.Job()
+    async def go():
+        for _ in range(10):
+            assert (await bot.call_llm([], ["api|m1", "api|m2"], job))[1] == "api|m1"
+    asyncio.run(go())
+    assert len(seen) == 11 and slept[0] == 21 and len(slept) == 2 and 55 < slept[1] <= 61
+    assert not bot.COOLDOWN
 
 
 def test_hanging_ai_is_abandoned(monkeypatch):

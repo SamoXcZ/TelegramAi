@@ -66,6 +66,7 @@ WORKSPACE_ROOT = Path(os.environ.get("WORKSPACE_DIR", "/tmp/workspace"))
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET") or hashlib.sha256(BOT_TOKEN.encode()).hexdigest()[:32]
 MAX_STEPS = int(os.environ.get("MAX_STEPS", "30"))        # max tool-use rounds per message
 LLM_TIMEOUT = int(os.environ.get("LLM_TIMEOUT", "90"))    # seconds to wait for one AI reply, then the next model is tried
+API_RPM = int(os.environ.get("API_RPM", "10"))    # requests per minute your own API allows, 0 = no limit
 MAX_HISTORY = 20        # messages remembered per chat
 RUN_TIMEOUT = int(os.environ.get("RUN_TIMEOUT", "240"))   # seconds a code/shell run may take
 THEOS = os.environ.get("THEOS", "/opt/theos")
@@ -204,6 +205,7 @@ TASKS: dict[int, asyncio.Task] = {}      # running request per chat, for /stop
 JOBS: dict[str, "Job"] = {}              # live progress per workspace
 PROCS: dict[str, set] = {}               # running commands per workspace, for /stop
 UPLOADS: dict[int, list] = {}            # files received since the last request
+API_CALLS: list[float] = []              # when the last requests to your own API were sent
 COOLDOWN: dict[str, float] = {}          # models that just failed are skipped for a while
 RESTORED: set[int] = set()
 BACKUP_MSG: dict[int, int] = {}
@@ -558,7 +560,27 @@ async def free_models() -> list[str]:
     return lst
 
 
-async def call_llm(messages: list, order: list[str]):
+async def wait_for_turn(job) -> None:
+    """Keep below the per-minute limit of the API instead of running into it."""
+    if not API_RPM:
+        return
+    now = time.time()
+    API_CALLS[:] = [t for t in API_CALLS if now - t < 61]
+    if len(API_CALLS) >= API_RPM:
+        await pause(61 - (now - API_CALLS[-API_RPM]), job)
+    API_CALLS.append(time.time())
+
+
+async def pause(seconds: float, job) -> None:
+    log.info("waiting %.0fs for the AI's request limit", seconds)
+    if job:
+        job.detail = f"Waiting {seconds:.0f}s for the AI's request limit"
+    await asyncio.sleep(seconds)
+    if job:
+        job.detail = "Thinking"
+
+
+async def call_llm(messages: list, order: list[str], job=None):
     errors = []
     bad = set()  # providers with a bad key
     now = time.time()
@@ -572,6 +594,8 @@ async def call_llm(messages: list, order: list[str]):
         t = time.time()
         try:
             for wait in (1.5, 3, 5, 0):
+                if prov == "api":
+                    await wait_for_turn(job)
                 # wait_for limits the whole request; httpx's own timeout restarts with every byte received
                 r = await asyncio.wait_for(HTTP.post(
                     cfg["base"] + "/chat/completions",
@@ -579,10 +603,15 @@ async def call_llm(messages: list, order: list[str]):
                     json={"model": model, "messages": messages, "tools": TOOLS, "tool_choice": "auto"},
                     timeout=LLM_TIMEOUT,
                 ), LLM_TIMEOUT)
-                # some APIs allow one request at a time: wait for the previous one to end
-                if not (wait and r.status_code == 429 and "concurrency" in r.text):
+                if not wait or r.status_code != 429:
                     break
-                await asyncio.sleep(wait)
+                if "concurrency" in r.text:  # one request at a time: wait for the previous one to end
+                    await asyncio.sleep(wait)
+                elif prov == "api" and "rate_limit" in r.text:
+                    after = r.headers.get("retry-after", "")
+                    await pause(min(int(after), 60) + 1 if after.isdigit() else 21, job)
+                else:
+                    break
             log.info("ai %s: HTTP %s in %.1fs", label, r.status_code, time.time() - t)
             if r.status_code != 200:
                 errors.append(f"{label}: {r.status_code} {r.text[:200]}")
@@ -627,7 +656,7 @@ async def run_agent(chat_id: int, user_text: str, job: Job, outbox: list) -> str
     stopped = False
     for _ in range(MAX_STEPS):
         compact(messages)
-        msg, used = await call_llm(messages, order)
+        msg, used = await call_llm(messages, order, job)
         order = [used] + [m for m in order if m != used]  # stick with the model that works
         calls = msg.get("tool_calls")
         if not calls:
