@@ -42,7 +42,7 @@ class FakeBot:
     async def send_document(self, chat, f, filename=None, **k):
         self.mid += 1; self.docs[self.mid] = (filename, f if isinstance(f, bytes) else f.read())
         return NS(message_id=self.mid)
-    async def edit_message_media(self, media, chat, mid):
+    async def edit_message_media(self, media, chat, mid, **k):
         self.docs[mid] = (bot.BACKUP_NAME, media.media.input_file_content)
     async def pin_chat_message(self, chat, mid, **k): self.pin = mid
     async def get_chat(self, chat): return NS(pinned_message=self.pinned)

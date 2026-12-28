@@ -1236,6 +1236,9 @@ async def backup(bot, chat_id: int) -> None:
         await upload_backup(bot, chat_id)
 
 
+SLOW = {"read_timeout": 90, "write_timeout": 180}   # up to 20MB from a slow server
+
+
 async def upload_backup(bot, chat_id: int) -> None:
     try:
         with tempfile.TemporaryFile() as tmp:
@@ -1249,12 +1252,12 @@ async def upload_backup(bot, chat_id: int) -> None:
         mid = BACKUP_MSG.get(chat_id)
         if mid:
             try:
-                await bot.edit_message_media(InputMediaDocument(data, caption=caption, filename=BACKUP_NAME), chat_id, mid)
+                await bot.edit_message_media(InputMediaDocument(data, caption=caption, filename=BACKUP_NAME), chat_id, mid, **SLOW)
                 BACKUP_SIG[chat_id] = sig
                 return
             except Exception as e:
                 log.warning("could not update the backup, sending a new one: %s", e)
-        m = await bot.send_document(chat_id, data, filename=BACKUP_NAME, caption=caption, disable_notification=True)
+        m = await bot.send_document(chat_id, data, filename=BACKUP_NAME, caption=caption, disable_notification=True, **SLOW)
         await bot.pin_chat_message(chat_id, m.message_id, disable_notification=True)
         BACKUP_MSG[chat_id] = m.message_id
         BACKUP_SIG[chat_id] = sig
