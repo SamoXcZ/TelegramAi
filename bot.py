@@ -63,6 +63,7 @@ WORKSPACE_ROOT = Path(os.environ.get("WORKSPACE_DIR", "/tmp/workspace"))
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET") or hashlib.sha256(BOT_TOKEN.encode()).hexdigest()[:32]
 MAX_STEPS = int(os.environ.get("MAX_STEPS", "30"))        # max tool-use rounds per message
 FIX_STEPS = int(os.environ.get("FIX_STEPS", "120"))       # the same while a build is failing and being fixed
+MAX_ROUNDS = max(1, int(os.environ.get("MAX_ROUNDS", "10")))   # how often a long job may reach that limit and continue by itself
 LLM_TIMEOUT = int(os.environ.get("LLM_TIMEOUT", "90"))    # seconds to wait for one AI reply, then the next model is tried
 API_RPM = int(os.environ.get("API_RPM", "10"))    # requests per minute your own API allows, 0 = no limit
 MAX_HISTORY = 20        # messages remembered per chat
@@ -330,6 +331,7 @@ class Job:
         self.steps: list[list] = []     # [icon, text]
         self.pct: int | None = None     # only known for builds
         self.detail = "Thinking"
+        self.notes = ""                 # the AI's own notes about a long job: what is done, what is next
 
     def start(self, text: str) -> list:
         step = ["⏳", text]
@@ -344,7 +346,8 @@ class Job:
         self.pct, self.detail = None, "Thinking"
 
     def summary(self) -> str:
-        return "\n[Steps done for this: " + "; ".join(f"{i} {t}" for i, t in self.steps[-12:]) + "]" if self.steps else ""
+        text = "\n[Steps done for this: " + "; ".join(f"{i} {t}" for i, t in self.steps[-12:]) + "]" if self.steps else ""
+        return text + (f"\n[Your notes from this job:\n{self.notes}]" if self.notes else "")
 
     def render(self, end: str = "") -> str:
         hidden = len(self.steps) - 6
@@ -852,7 +855,7 @@ async def pause(seconds: float, job) -> None:
         job.detail = "Thinking"
 
 
-async def call_llm(messages: list, order: list[str], job=None):
+async def call_llm(messages: list, order: list[str], job=None, tools: bool = True):
     errors = []
     bad = set()  # providers with a bad key
     now = time.time()
@@ -872,7 +875,7 @@ async def call_llm(messages: list, order: list[str], job=None):
                 r = await asyncio.wait_for(HTTP.post(
                     cfg["base"] + "/chat/completions",
                     headers={"Authorization": f"Bearer {cfg['key']}", "Content-Type": "application/json"},
-                    json={"model": model, "messages": messages, "tools": TOOLS, "tool_choice": "auto"},
+                    json={"model": model, "messages": messages, "tools": TOOLS, "tool_choice": "auto" if tools else "none"},
                     timeout=LLM_TIMEOUT,
                 ), LLM_TIMEOUT)
                 if not wait or r.status_code != 429:
@@ -970,6 +973,28 @@ async def save_progress(bot, chat_id: int, job: Job) -> None:
         await asyncio.shield(backup(bot, chat_id))  # /stop must not cut an upload in half
 
 
+async def next_round(start: list, messages: list, order: list[str], job: Job) -> list:
+    """The step limit was reached: the AI writes down where it is, then goes on with those notes and its latest steps."""
+    job.detail = "Saving where I am"
+    ask = ("[Automatic checkpoint] Write short notes so you can go on with this job later without the earlier messages: "
+           "what is finished, which files matter, the current problem with the exact error, what you already tried that did not "
+           "work, and the next step. Only the notes, no tools.")
+    try:
+        msg, _ = await call_llm(messages + [{"role": "user", "content": ask}], order, job, tools=False)
+        job.notes = clip((msg.get("content") or "").strip(), 6000) or job.notes
+    except LLMError as e:
+        log.warning("no checkpoint notes: %s", str(e)[:200])
+    done = messages[len(start):]
+    first = max(0, len(done) - 12)
+    while first < len(done) and not done[first].get("tool_calls"):  # a tool result needs the call before it
+        first += 1
+    job.detail = "Thinking"
+    return start + [
+        {"role": "assistant", "content": "My notes so far:\n" + (job.notes or job.summary() or "(none)")},
+        {"role": "user", "content": "[Automatic] Continue the job from exactly there until it is finished. Don't start over and "
+                                    "don't repeat what your notes say is done or did not work."}] + done[first:]
+
+
 async def run_agent(chat_id: int, user_text: str, job: Job, outbox: list, bot=None) -> str:
     ws = workspace(chat_id)
     hist = HISTORY.setdefault(chat_id, [])
@@ -979,12 +1004,23 @@ async def run_agent(chat_id: int, user_text: str, job: Job, outbox: list, bot=No
     chosen = CHAT_MODEL.get(chat_id, "auto")
     order = ([chosen] + [m for m in models if m != chosen]) if chosen != "auto" else list(models)
 
+    start = list(messages)
     final = ""
-    stopped = False
+    rounds = 1
     fixer = Fixer()
     tried_fixing = False
     steps = 0
-    while steps < (FIX_STEPS if tried_fixing else MAX_STEPS):
+    while True:
+        if steps >= (FIX_STEPS if tried_fixing else MAX_STEPS):
+            if rounds >= MAX_ROUNDS:
+                final = "I worked on this for a very long time and it is not finished. I remember where I am: say \"continue\" to go on."
+                break
+            messages = await next_round(start, messages, order, job)
+            rounds, steps = rounds + 1, 0
+            job.steps.append(["🔄", f"Long job, continuing by myself (part {rounds})"])
+            log.info("step limit reached, continuing with part %d", rounds)
+            BACKUP_TIME.pop(chat_id, None)
+            await save_progress(bot, chat_id, job)
         steps += 1
         compact(messages)
         msg, used = await call_llm(messages, order, job)
@@ -1024,21 +1060,13 @@ async def run_agent(chat_id: int, user_text: str, job: Job, outbox: list, bot=No
         for c, result in zip(calls, results):
             messages.append({"role": "tool", "tool_call_id": c["id"], "content": result})
         tried_fixing = tried_fixing or fixer.failing
-    else:
-        stopped = True
-        final = "Stopped: too many steps for one request. Say 'continue' and I'll pick up where I left off."
 
     if fixer.failing:  # never let it look finished when it is not
         final += "\n\n⚠️ The last build still fails. Say \"continue\" and I'll keep working on it."
 
-    if stopped:
-        # keep the tool work in memory so "continue" resumes instead of starting over
-        kept = messages[1:] + [{"role": "assistant", "content": final}]
-        HISTORY[chat_id] = trim_history(kept, 40)
-    else:
-        hist.append({"role": "user", "content": user_text + job.summary()})
-        hist.append({"role": "assistant", "content": final or "(done)"})
-        HISTORY[chat_id] = trim_history(hist, MAX_HISTORY)
+    hist.append({"role": "user", "content": user_text + job.summary()})
+    hist.append({"role": "assistant", "content": final or "(done)"})
+    HISTORY[chat_id] = trim_history(hist, MAX_HISTORY)
     return final
 
 

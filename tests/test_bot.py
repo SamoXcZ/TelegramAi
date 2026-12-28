@@ -432,6 +432,37 @@ def test_failing_build_is_not_given_up(monkeypatch):
     assert "works" in b.texts and not any("still fails" in t for t in b.texts)
 
 
+def long_job(monkeypatch, end_at):
+    """An AI that keeps calling tools. Its notes are 'NOTES'."""
+    for k, v in dict(API_RPM=0, MAX_STEPS=8, MAX_ROUNDS=3).items(): monkeypatch.setattr(bot, k, v)
+    def h(n, body):
+        if body["tool_choice"] == "none": return say("NOTES")
+        return say("finished") if n >= end_at else call(("run_shell", {"command": f"echo {n}"}))
+    seen = ai(monkeypatch, h)
+    b = FakeBot(); u, c, _ = update(b, text="big job"); asyncio.run(bot.on_text(u, c))
+    return [s[1] for s in seen], b
+
+
+def test_step_limit_continues_by_itself(monkeypatch):
+    seen, b = long_job(monkeypatch, end_at=14)
+    assert "finished" in b.texts and not any("very long time" in t for t in b.texts)
+    assert any("part 2" in t for t in b.texts + b.edits)
+    after = seen[9]["messages"]                  # 8 steps, the notes, then the first request of part 2
+    assert any(m["content"] == "big job" for m in after) and any("NOTES" in str(m["content"]) for m in after)
+    open_calls = set()
+    for m in after:                              # every tool result must follow its call
+        open_calls |= {c["id"] for c in m.get("tool_calls") or []}
+        assert m["role"] != "tool" or m["tool_call_id"] in open_calls
+    assert after[-1]["content"].startswith("8")  # the latest result is still there
+
+
+def test_very_long_job_ends_and_is_remembered(monkeypatch):
+    seen, b = long_job(monkeypatch, end_at=999)
+    assert len(seen) == 3 * 8 + 2 and any("very long time" in t for t in b.texts)
+    h = bot.HISTORY[CHAT]
+    assert h[0]["content"].startswith("big job") and "NOTES" in h[0]["content"]
+
+
 def test_giving_up_is_said_honestly(monkeypatch):
     monkeypatch.setattr(bot, "exec_tool", lambda *a: "BUILD FAILED\nerror: bad"); monkeypatch.setattr(bot, "API_RPM", 0)
     seen = ai(monkeypatch, lambda n, b: call(("build_tweak", {"project": "P"})) if n == 1 else say("all done!"))

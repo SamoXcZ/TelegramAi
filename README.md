@@ -42,6 +42,7 @@ Never put keys in this repository. They only belong in Render's environment vari
   very large binaries may fail to analyze.
 - A command that would use up the server's memory is stopped, so the bot stays alive. If the server does restart during a job,
   the bot tells you and "continue" picks it up from the last save.
+- Long jobs continue by themselves when they reach the step limit (up to `MAX_ROUNDS`, default 10). /stop ends them.
 - The bot can compile tweaks but cannot run iOS code. Test on your own device.
 
 ## Safety
