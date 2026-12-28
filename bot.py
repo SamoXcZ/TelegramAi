@@ -26,6 +26,7 @@ from urllib.parse import parse_qs, urlparse
 import httpx
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaDocument, Update
 from telegram.constants import ChatAction
+from telegram.error import RetryAfter
 from telegram.ext import (
     ApplicationBuilder,
     CallbackQueryHandler,
@@ -64,6 +65,7 @@ for part in os.environ.get("ALLOWED_USERS", "").split(","):
 WORKSPACE_ROOT = Path(os.environ.get("WORKSPACE_DIR", "/tmp/workspace"))
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET") or hashlib.sha256(BOT_TOKEN.encode()).hexdigest()[:32]
 MAX_STEPS = int(os.environ.get("MAX_STEPS", "30"))        # max tool-use rounds per message
+LLM_TIMEOUT = int(os.environ.get("LLM_TIMEOUT", "90"))    # seconds to wait for one AI reply, then the next model is tried
 MAX_HISTORY = 20        # messages remembered per chat
 RUN_TIMEOUT = int(os.environ.get("RUN_TIMEOUT", "240"))   # seconds a code/shell run may take
 THEOS = os.environ.get("THEOS", "/opt/theos")
@@ -197,6 +199,7 @@ HISTORY: dict[int, list] = {}
 CHAT_MODEL: dict[int, str] = {}
 LOCKS: dict[int, asyncio.Lock] = {}
 TASKS: dict[int, asyncio.Task] = {}      # running request per chat, for /stop
+JOBS: dict[str, "Job"] = {}              # live progress per workspace
 PROCS: dict[str, set] = {}               # running commands per workspace, for /stop
 UPLOADS: dict[int, list] = {}            # files received since the last request
 COOLDOWN: dict[str, float] = {}          # models that just failed are skipped for a while
@@ -272,6 +275,76 @@ def trim_history(h: list, n: int) -> list:
     return h
 
 
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+# What Theos prints -> how far the build is. Compiling fills the range from 15 to 65.
+STAGES = [("Cleaning", 3), ("Making all", 8), ("Preprocessing", 12), ("Compiling", 15), ("Linking", 70),
+          ("Generating debug symbols", 78), ("Stripping", 82), ("Signing", 86), ("Making stage", 92),
+          ("building package", 97)]
+SOURCE_EXT = {".x", ".xm", ".xi", ".xmi", ".m", ".mm", ".c", ".cc", ".cpp", ".swift"}
+
+
+def build_progress(output: str, sources: int) -> tuple[int, str]:
+    """Percentage and current stage, read from the Theos output so far."""
+    pct, label = 0, "Starting"
+    compiled = 0
+    for line in ANSI.sub("", output).splitlines():
+        for word, value in STAGES:
+            if word in line:
+                if word == "Compiling":
+                    value += int(50 * min(compiled / max(sources, 1), 0.95))
+                    compiled += 1
+                if value >= pct:
+                    pct, label = value, "Packaging the .deb" if word == "building package" else line.lstrip("=> ").rstrip(" …")
+                break
+    return pct, label
+
+
+def took(seconds: float) -> str:
+    m, sec = divmod(int(seconds), 60)
+    return f"{m}m {sec}s" if m else f"{sec}s"
+
+
+def bar(pct: int) -> str:
+    full = max(0, min(10, pct // 10))
+    return "▓" * full + "░" * (10 - full) + f" {pct}%"
+
+
+class Job:
+    """What the bot is doing right now. Shown in one Telegram message that updates itself."""
+
+    def __init__(self):
+        self.started = time.time()
+        self.steps: list[list] = []     # [icon, text]
+        self.pct: int | None = None     # only known for builds
+        self.detail = "Thinking"
+
+    def start(self, text: str) -> list:
+        step = ["⏳", text]
+        self.steps.append(step)
+        self.pct, self.detail = None, ""
+        return step
+
+    def finish(self, step: list, result: str) -> None:
+        code = re.search(r"\[exit code (-?\d+)\]\s*$", result)
+        bad = result.startswith(("BUILD FAILED", "Tool error", "Run error")) or (code and code[1] != "0")
+        step[0] = "❌" if bad else "✅"
+        self.pct, self.detail = None, "Thinking"
+
+    def render(self, end: str = "") -> str:
+        hidden = len(self.steps) - 6
+        lines = [f"… {hidden} earlier steps"] if hidden > 0 else []
+        lines += [f"{icon} {text}" for icon, text in self.steps[-6:]]
+        spent = took(time.time() - self.started)
+        if end:
+            return "\n".join(lines + ["", f"{end} in {spent}"])
+        if self.pct is not None:
+            lines += ["", bar(self.pct)]
+        else:  # length unknown: a moving block instead of an invented percentage
+            i = int((time.time() - self.started) / 3) % 8
+            lines += ["", "░" * i + "▓▓▓" + "░" * (7 - i)]
+        return "\n".join(lines + [f"{self.detail or 'Working'}… {spent}"])
+
+
 def kill_group(p) -> None:
     try:
         os.killpg(p.pid, signal.SIGKILL)
@@ -279,7 +352,7 @@ def kill_group(p) -> None:
         pass
 
 
-def run_proc(cmd, ws: Path, shell: bool, cwd: Path | None = None) -> tuple[int, str]:
+def run_proc(cmd, ws: Path, shell: bool, cwd: Path | None = None, watch=None) -> tuple[int, str]:
     # Secrets (bot token, API key) are NOT passed to the child process.
     env = {"PATH": os.environ.get("PATH", ""), "HOME": str(ws), "LANG": "C.UTF-8", "PYTHONIOENCODING": "utf-8",
            "THEOS": THEOS, "TERM": "dumb"}
@@ -295,7 +368,15 @@ def run_proc(cmd, ws: Path, shell: bool, cwd: Path | None = None) -> tuple[int, 
             return -1, f"Run error: {e}"
         running.add(p)
         try:
-            p.wait(timeout=RUN_TIMEOUT)
+            end = time.time() + RUN_TIMEOUT
+            while watch and time.time() < end:
+                try:
+                    p.wait(timeout=1)
+                    break
+                except subprocess.TimeoutExpired:
+                    # pread leaves the file position alone, the command is still writing to this file
+                    watch(os.pread(out.fileno(), 200_000, 0).decode("utf-8", "replace"))
+            p.wait(timeout=max(0.1, end - time.time()))
         except subprocess.TimeoutExpired:
             note = f"\n[timed out after {RUN_TIMEOUT}s]"
         finally:
@@ -310,7 +391,7 @@ def run_proc(cmd, ws: Path, shell: bool, cwd: Path | None = None) -> tuple[int, 
             head = out.read(3000).decode("utf-8", "replace")
             out.seek(size - 6000)
             text = f"{head}\n...[{size - 9000} bytes cut]...\n" + out.read().decode("utf-8", "replace")
-    return p.returncode, f"{text}{note}\n[exit code {p.returncode}]"
+    return p.returncode, f"{ANSI.sub('', text)}{note}\n[exit code {p.returncode}]"
 
 
 def tool_build_tweak(args: dict, ws: Path, outbox: list) -> str:
@@ -331,7 +412,15 @@ def tool_build_tweak(args: dict, ws: Path, outbox: list) -> str:
     if args.get("scheme", "rootless") == "rootless":
         cmd.append("THEOS_PACKAGE_SCHEME=rootless")
     started = time.time() - 1
-    code, out = run_proc(cmd, ws, shell=False, cwd=proj)
+    sources = sum(f.suffix in SOURCE_EXT for f in ws_files(proj))
+    job = JOBS.get(ws.name)
+
+    def watch(output: str) -> None:
+        if job:
+            job.pct, job.detail = build_progress(output, sources)
+
+    watch("")
+    code, out = run_proc(cmd, ws, shell=False, cwd=proj, watch=watch)
     if code != 0:
         return "BUILD FAILED\n" + out
     debs = [d for d in proj.glob("packages/*.deb") if d.stat().st_mtime >= started]
@@ -475,18 +564,21 @@ async def call_llm(messages: list, order: list[str]):
         if not cfg or prov in bad:
             continue
         label = f"{prov}/{model.replace(':free', '')}"
+        t = time.time()
         try:
             for wait in (1.5, 3, 5, 0):
-                r = await HTTP.post(
+                # wait_for limits the whole request; httpx's own timeout restarts with every byte received
+                r = await asyncio.wait_for(HTTP.post(
                     cfg["base"] + "/chat/completions",
                     headers={"Authorization": f"Bearer {cfg['key']}", "Content-Type": "application/json"},
                     json={"model": model, "messages": messages, "tools": TOOLS, "tool_choice": "auto"},
-                    timeout=120,
-                )
+                    timeout=LLM_TIMEOUT,
+                ), LLM_TIMEOUT)
                 # some APIs allow one request at a time: wait for the previous one to end
                 if not (wait and r.status_code == 429 and "concurrency" in r.text):
                     break
                 await asyncio.sleep(wait)
+            log.info("ai %s: HTTP %s in %.1fs", label, r.status_code, time.time() - t)
             if r.status_code != 200:
                 errors.append(f"{label}: {r.status_code} {r.text[:200]}")
                 if r.status_code == 401:
@@ -500,17 +592,24 @@ async def call_llm(messages: list, order: list[str]):
                 continue
             return data["choices"][0]["message"], key
         except Exception as e:
+            log.warning("ai %s: %s after %.1fs", label, type(e).__name__, time.time() - t)
             errors.append(f"{label}: {type(e).__name__} {e}")
             COOLDOWN[key] = time.time() + 60
     raise LLMError("\n\n".join(errors[:3]) or "No models available")
 
 
+VERBS = {"create_file": "Writing", "edit_file": "Editing", "read_file": "Reading", "send_file": "Sending",
+         "send_zip": "Zipping", "list_files": "Looking at the workspace", "build_tweak": "🔨 Building",
+         "run_shell": "Running:", "run_python": "Running Python", "web_search": "Searching:", "web_fetch": "Opening"}
+
+
 def describe(name: str, args: dict) -> str:
-    what = args.get("command") or args.get("name") or args.get("project") or args.get("query") or args.get("url") or ""
-    return f"⚙️ {name} {str(what).splitlines()[0][:120] if what else ''}".strip()
+    what = next((str(args[k]) for k in ("command", "name", "zip_name", "project", "query", "url") if args.get(k)), "")
+    first = what.strip().splitlines()[0] if what.strip() else ""
+    return f"{VERBS.get(name, name)} {first[:80]}{'…' if len(first) > 80 else ''}".strip()
 
 
-async def run_agent(chat_id: int, user_text: str, progress, outbox: list) -> str:
+async def run_agent(chat_id: int, user_text: str, job: Job, outbox: list) -> str:
     ws = workspace(chat_id)
     hist = HISTORY.setdefault(chat_id, [])
     messages = [{"role": "system", "content": SYSTEM_PROMPT}] + hist + [{"role": "user", "content": user_text}]
@@ -538,8 +637,12 @@ async def run_agent(chat_id: int, user_text: str, progress, outbox: list) -> str
                 assert isinstance(args, dict)
             except Exception:
                 return "Invalid JSON arguments, try again."
-            await progress(describe(fn["name"], args))
-            return await asyncio.to_thread(exec_tool, fn["name"], args, ws, outbox)
+            step = job.start(describe(fn["name"], args))
+            t = time.time()
+            result = await asyncio.to_thread(exec_tool, fn["name"], args, ws, outbox)
+            log.info("tool %s: %.1fs", fn["name"], time.time() - t)
+            job.finish(step, result)
+            return result
 
         if all(c["function"]["name"] in READ_ONLY for c in calls):
             results = await asyncio.gather(*(run_call(c) for c in calls))
@@ -580,14 +683,14 @@ async def big_client():
         return _big["client"]
 
 
-async def big_download(chat_id: int, message_id: int, dest: Path) -> None:
+async def big_download(chat_id: int, message_id: int, dest: Path, on_progress=None) -> None:
     client = await big_client()
     msg = await client.get_messages(chat_id, ids=message_id)
     if not msg or not msg.file:
         raise LookupError("the file is no longer in the chat")
     try:
         with open(dest, "wb") as f:
-            await client.download_media(msg, file=f)
+            await client.download_media(msg, file=f, progress_callback=on_progress)
         if dest.stat().st_size != msg.file.size:
             raise IOError("the download was incomplete")
     except BaseException:
@@ -847,7 +950,8 @@ async def handle_request(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: s
 
 
 async def do_request(bot, chat_id: int, text: str):
-    status = {"id": None, "t": 0.0}
+    job = JOBS[str(chat_id)] = Job()
+    shown = {"id": None}
 
     async def typing():
         while True:
@@ -857,17 +961,25 @@ async def do_request(bot, chat_id: int, text: str):
                 pass
             await asyncio.sleep(4.5)
 
-    async def progress(line: str):
-        if time.time() - status["t"] < 2:
-            return  # Telegram limits how often messages may be edited
-        status["t"] = time.time()
-        try:
-            if status["id"]:
-                await bot.edit_message_text(line, chat_id, status["id"])
-            else:
-                status["id"] = (await bot.send_message(chat_id, line, disable_notification=True)).message_id
-        except Exception:
-            pass
+    async def show(text: str):
+        if shown["id"]:
+            await bot.edit_message_text(text, chat_id, shown["id"])
+        else:
+            m = await bot.send_message(chat_id, text, disable_notification=True)
+            shown["id"] = m.message_id
+
+    async def live():
+        await asyncio.sleep(1)
+        while True:
+            pause = 3  # Telegram limits how often a message may be edited
+            if job.steps:
+                try:
+                    await show(job.render())
+                except RetryAfter as e:
+                    pause = int(getattr(e.retry_after, "total_seconds", lambda: e.retry_after)()) + 1
+                except Exception:
+                    pass
+            await asyncio.sleep(pause)
 
     uploads = UPLOADS.pop(chat_id, [])
     if uploads:
@@ -875,17 +987,16 @@ async def do_request(bot, chat_id: int, text: str):
     files: list[Path] = []  # filled while the job runs, so finished files are sent even if it fails later
     started = time.time()
     typer = asyncio.create_task(typing())
-    task = TASKS[chat_id] = asyncio.create_task(run_agent(chat_id, text, progress, files))
+    updates = asyncio.create_task(live())
+    task = TASKS[chat_id] = asyncio.create_task(run_agent(chat_id, text, job, files))
     try:
         await asyncio.wait({task})
     finally:
         typer.cancel()
+        updates.cancel()
+        await asyncio.gather(typer, updates, return_exceptions=True)
         TASKS.pop(chat_id, None)
-    if status["id"]:
-        try:
-            await bot.delete_message(chat_id, status["id"])
-        except Exception:
-            pass
+        JOBS.pop(str(chat_id), None)
     err = None if task.cancelled() else task.exception()
     if task.cancelled():
         reply = "🛑 Stopped."
@@ -896,6 +1007,14 @@ async def do_request(bot, chat_id: int, text: str):
         reply = f"Error: {type(err).__name__}: {err}"
     else:
         reply = task.result()
+    if job.steps:
+        for step in job.steps:
+            if step[0] == "⏳":
+                step[0] = "🛑"
+        try:
+            await show(job.render("🛑 Stopped" if task.cancelled() else "⚠️ Ended with an error" if err else "🏁 Finished"))
+        except Exception:
+            pass
     log.info("job ended after %.0fs: %s, %d file(s)", time.time() - started,
              "stopped" if task.cancelled() else type(err).__name__ if err else "ok", len(files))
     if reply:
@@ -938,8 +1057,19 @@ async def on_file(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             if shutil.disk_usage(ws).free < size + 200 * MB:
                 return await msg.reply_text("Not enough free disk space on the server. Delete files or use /wipe.")
             if size > 20 * MB:
-                await msg.reply_text(f"⬇️ Downloading {name} ({size // MB}MB)...")
-                await big_download(chat_id, msg.message_id, p)
+                head = f"⬇️ Downloading {name} ({size // MB}MB)"
+                note = await msg.reply_text(f"{head}\n{bar(0)}")
+                last = {"t": time.time()}
+
+                async def on_progress(done, total):
+                    if time.time() - last["t"] >= 3:
+                        last["t"] = time.time()
+                        try:
+                            await note.edit_text(f"{head}\n{bar(int(done * 100 / (total or size)))}")
+                        except Exception:
+                            pass
+
+                await big_download(chat_id, msg.message_id, p, on_progress)
             else:
                 await (await media.get_file()).download_to_drive(p)
         except Exception as e:

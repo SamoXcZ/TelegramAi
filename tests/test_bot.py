@@ -31,11 +31,11 @@ class FakeBot:
     id = 7
 
     def __init__(self, pinned=None):
-        self.pinned, self.texts, self.docs, self.mid = pinned, [], {}, 100
+        self.pinned, self.texts, self.docs, self.mid, self.edits = pinned, [], {}, 100, []
 
     async def send_message(self, chat, text, **k):
         self.mid += 1; self.texts.append(text); return NS(message_id=self.mid)
-    async def edit_message_text(self, *a, **k): pass
+    async def edit_message_text(self, text, *a, **k): self.edits.append(text)
     async def delete_message(self, *a): pass
     async def send_chat_action(self, *a): pass
     async def send_document(self, chat, f, filename=None, **k):
@@ -118,11 +118,43 @@ def test_waits_when_api_allows_one_request(monkeypatch):
     assert msg["content"] == "ok" and used == "api|m1" and len(seen) == 3
 
 
+def test_hanging_ai_is_abandoned(monkeypatch):
+    async def h(req):
+        if json.loads(req.content)["model"] == "m1": await asyncio.sleep(30)
+        return say("ok")
+    monkeypatch.setattr(bot, "HTTP", httpx.AsyncClient(transport=httpx.MockTransport(h)))
+    monkeypatch.setattr(bot, "LLM_TIMEOUT", 0.3)
+    assert asyncio.run(bot.call_llm([], ["api|m1", "api|m2"]))[1] == "api|m2"
+
+
 def test_finished_files_are_sent_even_if_the_ai_fails(monkeypatch):
     ai(monkeypatch, lambda n, b: call(("create_file", {"name": "a", "content": "hi"}), ("send_file", {"name": "a"}))
        if n == 1 else httpx.Response(500, text="down"))
     b = FakeBot(); u, c, _ = update(b, text="go"); asyncio.run(bot.on_text(u, c))
     assert "AI error" in b.texts[-1] and ("a", b"hi") in b.docs.values()
+
+
+def test_build_progress_follows_theos():
+    out, seen = "", []
+    for line in ["==> Cleaning…", "> Making all for tweak T…", "==> \x1b[1mPreprocessing Tweak.x…\x1b[m", "==> Compiling Tweak.x (arm64)…",
+                 "==> Compiling b.m (arm64)…", "==> Linking tweak T (arm64)…", "==> Signing T…", "dm.pl: building package `x'"]:
+        out += line + "\n"; seen.append(bot.build_progress(out, 2))
+    assert [p for p, _ in seen] == [3, 8, 12, 15, 40, 70, 86, 97]
+    assert seen[3][1] == "Compiling Tweak.x (arm64)" and bot.build_progress("", 1) == (0, "Starting")
+
+
+def test_live_progress_message_and_finish(monkeypatch):
+    ai(monkeypatch, lambda n, b: call(("run_shell", {"command": "sleep 2"}), ("run_shell", {"command": "false"}))
+       if n == 1 else say("ok"))
+    b = FakeBot(); u, c, _ = update(b, text="go"); asyncio.run(bot.on_text(u, c))
+    assert "⏳ Running: sleep 2" in b.texts[0] and "▓▓▓" in b.texts[0]
+    assert "✅ Running: sleep 2" in b.edits[-1] and "❌ Running: false" in b.edits[-1] and "Finished in" in b.edits[-1]
+    assert not bot.JOBS
+
+
+def test_plain_chat_shows_no_progress_message(monkeypatch):
+    ai(monkeypatch, lambda n, b: say("hello")); b = FakeBot(); u, c, _ = update(b, text="hi")
+    asyncio.run(bot.on_text(u, c)); assert b.texts == ["hello"]
 
 
 def test_strangers_are_refused(monkeypatch):
@@ -176,7 +208,7 @@ class FakeBig:
     """Stands in for the Telethon client."""
     def __init__(self, data, size=None): self.data, self.size, self.sent = data, size or len(data), []
     async def get_messages(self, chat, ids): self.asked = ids; return NS(file=NS(size=self.size))
-    async def download_media(self, msg, file): file.write(self.data)
+    async def download_media(self, msg, file, progress_callback=None): file.write(self.data)
     async def send_file(self, chat, path, **k): self.sent.append(Path(path).name)
 
 
@@ -273,8 +305,16 @@ def test_stop_ends_running_command(monkeypatch):
 @pytest.mark.parametrize("scheme", ["rootless", "rootful"])
 def test_builds_a_real_tweak(scheme):
     ws, outbox = bot.workspace(CHAT), []
+    seen = []
+    class Spy(bot.Job):
+        def __setattr__(self, k, v):
+            if k == "pct" and v is not None: seen.append(v)
+            super().__setattr__(k, v)
+    bot.JOBS[str(CHAT)] = Spy()
     r = bot.exec_tool("build_tweak", {"project": "CITest", "files": TWEAK, "scheme": scheme}, ws, outbox)
     assert r.startswith("BUILD OK"), r
+    assert seen == sorted(seen) and "\x1b" not in r
+    bot.JOBS.clear()
     assert len(outbox) == 1 and outbox[0].stat().st_size > 500
     r = bot.exec_tool("build_tweak", {"project": "CITest", "files": {"Tweak.x": "%hook Broken\n- (void)a { oops }\n%end\n"}}, ws, outbox)
     assert r.startswith("BUILD FAILED") and "oops" in r and len(outbox) == 1
