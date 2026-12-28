@@ -195,7 +195,7 @@ if GITHUB_ON:
     TOOLS.append({"type": "function", "function": {
         "name": "build_on_github",
         "description": "Like build_tweak, but compiles on GitHub Actions, which has much more memory and CPU. Use it for big projects "
-                       "(ImGui, many or large source files) or after MEMORY LIMIT. Waits for the result, returns the compiler errors "
+                       "(ImGui, many or large source files), after MEMORY LIMIT, and for every build when the user asks for GitHub. Waits for the result, returns the compiler errors "
                        "or sends the .deb. After a failure, fix the files and call it again with only project.",
         "parameters": {"type": "object", "properties": {
             "project": {"type": "string", "description": "Folder in the workspace that contains the Makefile"},
