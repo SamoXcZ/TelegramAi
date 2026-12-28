@@ -535,6 +535,7 @@ jobs:
         run: |
           mkdir -p out project
           unzip -q project.zip -d project
+          find project -exec touch {} +
           cd project
           set -o pipefail
           make -k -j"$(nproc)" package FINALPACKAGE=1 messages=no @SCHEME@ 2>&1 | tee ../out/build.log
@@ -677,7 +678,7 @@ def github_result(client, commit: str, proj: Path, ws: Path, outbox: list, tell,
                         debs.append(p)
     if run["conclusion"] == "success" and debs:
         outbox.extend(debs)
-        return f"BUILD OK on GitHub, queued to be sent: {', '.join(d.name for d in debs)}\n{text[-1500:]}"
+        return f"BUILD OK on GitHub, queued to be sent: {', '.join(d.name for d in debs)}\n{ANSI.sub('', text)[-1500:]}"
     if not text:
         raise GitHubError(f"GITHUB ERROR: the build ended ({run['conclusion']}) before compiling. This is not a problem in the code. "
                           f"See {run['html_url']}")
