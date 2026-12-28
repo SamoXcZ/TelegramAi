@@ -550,6 +550,14 @@ def test_github_build_errors_come_back_then_the_deb_is_sent(monkeypatch):
     assert r.startswith("BUILD OK") and outbox[0].read_bytes() == b"DEB"
 
 
+def test_shell_compiles_are_sent_to_github(monkeypatch):
+    ws = bot.workspace(CHAT); monkeypatch.setattr(bot, "GITHUB_ON", True)
+    for c in ("make", "cd P && make package 2>&1 | tail", "cd P; FOO=1 make -j4", "cd P\ntimeout 200 make all"):
+        assert "build_on_github" in bot.exec_tool("run_shell", {"command": c}, ws, []), c
+    for c in ("echo make", "cat Makefile", "grep -n make f; true", "make --version", "echo 'please make it'"):
+        assert "build_on_github" not in bot.exec_tool("run_shell", {"command": c}, ws, []), c
+
+
 def test_github_never_uploads_to_a_public_repo(monkeypatch):
     asked = fake_github(monkeypatch, "", False, "failure", private=False)
     assert "public" in bot.exec_tool("build_on_github", {"project": "P", "files": TWEAK}, bot.workspace(CHAT), [])

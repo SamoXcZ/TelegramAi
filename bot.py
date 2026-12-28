@@ -73,7 +73,7 @@ MAX_HISTORY = 20        # messages remembered per chat
 RUN_TIMEOUT = int(os.environ.get("RUN_TIMEOUT", "240"))   # seconds a code/shell run may take
 BUILD_TIMEOUT = int(os.environ.get("BUILD_TIMEOUT", "900"))   # the same for build_tweak, which is slow on a small server
 MEM_LIMIT_MB = int(os.environ.get("MEM_LIMIT_MB", "0"))   # memory of the server, 0 = find out
-MEM_SPARE_MB = 50       # always left free: over the limit, the server kills the bot together with the command
+MEM_SPARE_MB = 90       # always left free: over the limit, the server kills the bot together with the command
 SAVE_EVERY = 60         # seconds between backups while a job is running
 # Optional: build big projects on GitHub Actions. A private repository and a token that can only access that one.
 GITHUB_TOKEN = env_key("GITHUB_TOKEN")
@@ -410,7 +410,8 @@ def group_memory() -> int:
     """What the system itself counts for this container, without file caches. 0 if it doesn't say."""
     try:
         stat = dict(line.split() for line in Path("/sys/fs/cgroup/memory.stat").read_text().splitlines())
-        return int(stat["anon"]) + int(stat.get("shmem", 0))
+        # "kernel" and files that are still being written can't be freed at once either
+        return sum(int(stat.get(k, 0)) for k in ("anon", "shmem", "kernel", "file_dirty", "file_writeback"))
     except (OSError, ValueError, KeyError):
         return 0
 
@@ -455,6 +456,13 @@ def run_proc(cmd, ws: Path, shell: bool, cwd: Path | None = None, watch=None, ti
         except Exception as e:
             return -1, f"Run error: {e}"
         running.add(p)
+        for change in (lambda: os.setpriority(os.PRIO_PROCESS, p.pid, 15),  # the bot must stay fast enough to watch the memory
+                       lambda: Path("/proc", str(p.pid), "oom_score_adj").write_text("1000")):  # the first one to go, not the bot
+            try:
+                change()
+            except OSError:
+                pass
+        reported = time.time()
         try:
             end = time.time() + timeout
             total = total_memory() if os.path.isdir("/proc/self") else 0
@@ -471,6 +479,9 @@ def run_proc(cmd, ws: Path, shell: bool, cwd: Path | None = None, watch=None, ti
                         note = (f"\n[MEMORY LIMIT: stopped, because this server only has {total // MB}MB of memory. "
                                 "Running the same command again will not help.]")
                         break
+                    if total and time.time() - reported >= 15:
+                        reported = time.time()
+                        log.info("still running, %d of %dMB used", memory_in_use() // MB, total // MB)
                     if time.time() >= end:
                         note = f"\n[timed out after {timeout}s]"
                         break
@@ -769,6 +780,9 @@ def tool_web_search(q: str) -> str:
     return "\n\n".join(out)
 
 
+MAKE = re.compile(r"(?:^|[;&|(]|\bthen|\bdo)\s*(?:\w+=\S*\s+)*(?:(?:time|nice|exec|timeout\s+\S+)\s+)?g?make\b(?!\s+(?:-n|--version|clean\s*(?:$|[;&|])))", re.M)
+
+
 def exec_tool(name: str, args: dict, ws: Path, outbox: list) -> str:
     try:
         if name == "create_file":
@@ -824,6 +838,9 @@ def exec_tool(name: str, args: dict, ws: Path, outbox: list) -> str:
             script = write_text(ws, ".run.py", args["code"])
             return run_proc([sys.executable, str(script)], ws, shell=False)[1]
         if name == "run_shell":
+            if GITHUB_ON and MAKE.search(args["command"]):
+                return ("Not run: compiling with run_shell can crash this server. Use build_on_github with the project folder "
+                        "(or build_tweak for a very small project).")
             return run_proc(args["command"], ws, shell=True)[1]
         if name == "web_fetch":
             r = httpx.get(args["url"], headers={"User-Agent": UA}, timeout=20, follow_redirects=True)
@@ -1118,6 +1135,8 @@ async def run_agent(chat_id: int, user_text: str, job: Job, outbox: list, bot=No
             if is_heavy(fn["name"], args):
                 await save_progress(bot, chat_id, job)
             step = job.start(describe(fn["name"], args))
+            if is_heavy(fn["name"], args):
+                log.info("tool %s started", fn["name"])
             t = time.time()
             result = await asyncio.to_thread(exec_tool, fn["name"], args, ws, outbox)
             log.info("tool %s: %.1fs", fn["name"], time.time() - t)
