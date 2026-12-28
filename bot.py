@@ -7,6 +7,7 @@ Telegram AI agent with a workspace.
 - Only users listed in ALLOWED_USERS can use it.
 """
 import asyncio
+import base64
 import hashlib
 import html as htmllib
 import json
@@ -19,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 import zipfile
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -64,6 +66,17 @@ LLM_TIMEOUT = int(os.environ.get("LLM_TIMEOUT", "90"))    # seconds to wait for 
 API_RPM = int(os.environ.get("API_RPM", "10"))    # requests per minute your own API allows, 0 = no limit
 MAX_HISTORY = 20        # messages remembered per chat
 RUN_TIMEOUT = int(os.environ.get("RUN_TIMEOUT", "240"))   # seconds a code/shell run may take
+BUILD_TIMEOUT = int(os.environ.get("BUILD_TIMEOUT", "900"))   # the same for build_tweak, which is slow on a small server
+MEM_LIMIT_MB = int(os.environ.get("MEM_LIMIT_MB", "0"))   # memory of the server, 0 = find out
+MEM_SPARE_MB = 50       # always left free: over the limit, the server kills the bot together with the command
+SAVE_EVERY = 60         # seconds between backups while a job is running
+# Optional: build big projects on GitHub Actions. A private repository and a token that can only access that one.
+GITHUB_TOKEN = env_key("GITHUB_TOKEN")
+GITHUB_REPO = re.sub(r"^https?://github\.com/|\.git$|/$", "", env_key("GITHUB_REPO"))
+GITHUB_ON = bool(GITHUB_TOKEN and GITHUB_REPO)
+GITHUB_API = "https://api.github.com"
+GITHUB_TIMEOUT = 25 * 60
+GITHUB_POLL = 5
 THEOS = os.environ.get("THEOS", "/opt/theos")
 # In Docker the bot is root and the AI's commands run as this user, so they cannot read the bot's keys.
 RUN_AS = os.environ.get("RUN_AS_USER", "") if hasattr(os, "geteuid") and os.geteuid() == 0 else ""
@@ -113,6 +126,11 @@ MyTweak_CFLAGS = -fobjc-arc
 include $(THEOS_MAKE_PATH)/tweak.mk
 Makefile recipes need real tabs. Scheme is "rootless" for modern jailbreaks (iOS 15+), "rootful" for older ones.
 You can compile and inspect, but you cannot run iOS code here, so tell the user to test on their device.
+
+This server has very little memory. If a result says MEMORY LIMIT, do not repeat the same command: use build_on_github if you
+have that tool, otherwise compile less at once or tell the user the project is too big for this server.
+When a build fails, read the errors, fix the code with edit_file and build again until it succeeds or you are sure you can't fix it.
+Fix the real cause: never delete or comment out features just to make it compile without telling the user.
 
 Reverse engineering (use run_shell): file, strings, unzip (IPA), dpkg-deb -x (deb), ipsw macho info FILE, ipsw class-dump FILE,
 ipsw macho disass FILE --symbol NAME, rabin2 -I/-l/-i/-E/-z FILE, r2 -q -e scr.color=0 -c 'aa; afl' FILE, ldid -e FILE (entitlements).
@@ -172,6 +190,18 @@ TOOLS = [
         "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}}},
 ]
 
+if GITHUB_ON:
+    TOOLS.append({"type": "function", "function": {
+        "name": "build_on_github",
+        "description": "Like build_tweak, but compiles on GitHub Actions, which has much more memory and CPU. Use it for big projects "
+                       "(ImGui, many or large source files) or after MEMORY LIMIT. Waits for the result, returns the compiler errors "
+                       "or sends the .deb. After a failure, fix the files and call it again with only project.",
+        "parameters": {"type": "object", "properties": {
+            "project": {"type": "string", "description": "Folder in the workspace that contains the Makefile"},
+            "files": {"type": "object", "additionalProperties": {"type": "string"},
+                      "description": "Optional new or changed files, path to content"},
+            "scheme": {"type": "string", "enum": ["rootless", "rootful"]}}, "required": ["project"]}}})
+
 HISTORY: dict[int, list] = {}
 CHAT_MODEL: dict[int, str] = {}
 LOCKS: dict[int, asyncio.Lock] = {}
@@ -185,6 +215,10 @@ RESTORED: set[int] = set()
 BACKUP_MSG: dict[int, int] = {}
 SOURCES: dict[int, dict] = {}            # uploaded file name -> Telegram message it came from
 BACKUP_SIG: dict[int, str] = {}
+BACKUP_TIME: dict[int, float] = {}
+BACKUP_LOCKS: dict[int, asyncio.Lock] = {}
+BUSY: dict[int, dict] = {}               # the running request, saved in the backup so a crash can be reported
+INTERRUPTED: dict[int, str] = {}         # a request that was cut off by a restart
 READ_ONLY = {"read_file", "list_files", "web_fetch", "web_search"}
 _models_cache = {"t": 0.0, "list": []}
 HTTP = httpx.AsyncClient(timeout=90)
@@ -304,7 +338,7 @@ class Job:
 
     def finish(self, step: list, result: str) -> None:
         code = re.search(r"\[exit code (-?\d+)\]\s*$", result)
-        bad = result.startswith(("BUILD FAILED", "Tool error", "Run error")) or (code and code[1] != "0")
+        bad = result.startswith(("BUILD FAILED", "MEMORY LIMIT", "GITHUB ERROR", "Tool error", "Run error")) or (code and code[1] != "0")
         step[0] = "❌" if bad else "✅"
         self.pct, self.detail = None, "Thinking"
 
@@ -333,13 +367,49 @@ def kill_group(p) -> None:
         pass
 
 
-def run_proc(cmd, ws: Path, shell: bool, cwd: Path | None = None, watch=None) -> tuple[int, str]:
+def total_memory() -> int:
+    """Bytes the bot and its commands may use together, 0 if unknown."""
+    if MEM_LIMIT_MB:
+        return MEM_LIMIT_MB * MB
+    for f in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        try:
+            n = int(Path(f).read_text())
+            if n < 1 << 40:
+                return n
+        except (OSError, ValueError):  # not there, or "max"
+            pass
+    return 512 * MB if os.environ.get("RENDER") else 0
+
+
+def used_memory(pid: str) -> int:
+    """Memory of a process that cannot be reclaimed (mapped program files do not count)."""
+    try:
+        text = Path("/proc", pid, "status").read_text()
+    except OSError:
+        return 0
+    return sum(int(n) for n in re.findall(r"^(?:RssAnon|RssShmem):\s+(\d+)", text, re.M)) * 1024
+
+
+def commands_memory() -> int:
+    """Memory of everything the bot started. Only this service runs in the container, so that is all other processes."""
+    me = str(os.getpid())
+    return sum(used_memory(p) for p in os.listdir("/proc") if p.isdigit() and p != me)
+
+
+def out_of_memory(total: int) -> bool:
+    return bool(total) and used_memory("self") + commands_memory() > total - MEM_SPARE_MB * MB
+
+
+def run_proc(cmd, ws: Path, shell: bool, cwd: Path | None = None, watch=None, timeout: int = 0) -> tuple[int, str]:
+    timeout = timeout or RUN_TIMEOUT
     # Secrets (bot token, API key) are NOT passed to the child process.
     env = {"PATH": os.environ.get("PATH", ""), "HOME": str(ws), "LANG": "C.UTF-8", "PYTHONIOENCODING": "utf-8",
-           "THEOS": THEOS, "TERM": "dumb"}
+           "THEOS": THEOS, "TERM": "dumb",
+           "_THEOS_MAKE_PARALLEL_BUILDING": "no"}  # one file at a time, to save memory
     who = {"user": RUN_AS, "group": RUN_AS, "extra_groups": []} if RUN_AS else {}
     running = PROCS.setdefault(ws.name, set())
     note = ""
+    memory = False
     # Output goes to a file, not memory: a noisy command must not take the bot down.
     with tempfile.TemporaryFile() as out:
         try:
@@ -349,17 +419,27 @@ def run_proc(cmd, ws: Path, shell: bool, cwd: Path | None = None, watch=None) ->
             return -1, f"Run error: {e}"
         running.add(p)
         try:
-            end = time.time() + RUN_TIMEOUT
-            while watch and time.time() < end:
+            end = time.time() + timeout
+            total = total_memory() if os.path.isdir("/proc/self") else 0
+            shown = time.time()
+            while True:
                 try:
-                    p.wait(timeout=1)
+                    p.wait(timeout=max(0.05, min(0.25, end - time.time())))
                     break
                 except subprocess.TimeoutExpired:
-                    # pread leaves the file position alone, the command is still writing to this file
-                    watch(os.pread(out.fileno(), 200_000, 0).decode("utf-8", "replace"))
-            p.wait(timeout=max(0.1, end - time.time()))
-        except subprocess.TimeoutExpired:
-            note = f"\n[timed out after {RUN_TIMEOUT}s]"
+                    if out_of_memory(total):
+                        kill_group(p)
+                        memory = True
+                        note = (f"\n[MEMORY LIMIT: stopped, because this server only has {total // MB}MB of memory. "
+                                "Running the same command again will not help.]")
+                        break
+                    if time.time() >= end:
+                        note = f"\n[timed out after {timeout}s]"
+                        break
+                    if watch and time.time() - shown >= 1:
+                        shown = time.time()
+                        # pread leaves the file position alone, the command is still writing to this file
+                        watch(os.pread(out.fileno(), 200_000, 0).decode("utf-8", "replace"))
         finally:
             kill_group(p)  # also ends anything left in the background
             p.wait()
@@ -372,13 +452,15 @@ def run_proc(cmd, ws: Path, shell: bool, cwd: Path | None = None, watch=None) ->
             head = out.read(3000).decode("utf-8", "replace")
             out.seek(size - 6000)
             text = f"{head}\n...[{size - 9000} bytes cut]...\n" + out.read().decode("utf-8", "replace")
-    return p.returncode, f"{ANSI.sub('', text)}{note}\n[exit code {p.returncode}]"
+    head = "MEMORY LIMIT\n" if memory else ""
+    return p.returncode, f"{head}{ANSI.sub('', text)}{note}\n[exit code {p.returncode}]"
 
 
-def tool_build_tweak(args: dict, ws: Path, outbox: list) -> str:
+def prepare_project(args: dict, ws: Path) -> tuple[Path, str]:
+    """Writes the given files. Returns (project folder, problem or "")."""
     proj = safe_path(ws, args["project"])
     if proj == ws.resolve():
-        return "project must be a folder name inside the workspace"
+        return proj, "project must be a folder name inside the workspace"
     files = args.get("files") or {}
     if isinstance(files, str):
         files = json.loads(files)
@@ -386,10 +468,17 @@ def tool_build_tweak(args: dict, ws: Path, outbox: list) -> str:
         safe_path(proj, name)  # rejects paths outside the project
         write_text(ws, f"{args['project']}/{name}", content)
     if not (proj / "Makefile").is_file():
-        return "There is no Makefile in this project. Pass it in files."
+        return proj, "There is no Makefile in this project. Pass it in files."
+    return proj, ""
+
+
+def tool_build_tweak(args: dict, ws: Path, outbox: list) -> str:
+    proj, problem = prepare_project(args, ws)
+    if problem:
+        return problem
     if not Path(THEOS, "makefiles").is_dir():
         return "Theos is not installed on this server (the bot must be deployed with the Dockerfile)."
-    cmd = ["make", "clean", "package", "FINALPACKAGE=1", "messages=no"]
+    cmd = ["make", "-j1", "clean", "package", "FINALPACKAGE=1", "messages=no"]
     if args.get("scheme", "rootless") == "rootless":
         cmd.append("THEOS_PACKAGE_SCHEME=rootless")
     started = time.time() - 1
@@ -401,7 +490,7 @@ def tool_build_tweak(args: dict, ws: Path, outbox: list) -> str:
             job.pct, job.detail = build_progress(output, sources)
 
     watch("")
-    code, out = run_proc(cmd, ws, shell=False, cwd=proj, watch=watch)
+    code, out = run_proc(cmd, ws, shell=False, cwd=proj, watch=watch, timeout=BUILD_TIMEOUT)
     if code != 0:
         return "BUILD FAILED\n" + out
     debs = [d for d in proj.glob("packages/*.deb") if d.stat().st_mtime >= started]
@@ -409,6 +498,191 @@ def tool_build_tweak(args: dict, ws: Path, outbox: list) -> str:
         return "make finished but produced no .deb\n" + out
     outbox.extend(debs)
     return f"BUILD OK, queued to be sent: {', '.join(d.name for d in debs)}\n{out}"
+
+
+# ---------------- Builds on GitHub Actions ----------------
+# Each build is a commit of its own (this workflow + the zipped project) on a temporary branch.
+GITHUB_WORKFLOW = r"""name: Build
+on:
+  push:
+    branches: ["build-*"]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Theos
+        run: |
+          set -eu
+          export THEOS="$HOME/theos"
+          echo "THEOS=$THEOS" >> "$GITHUB_ENV"
+          (sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends fakeroot rsync perl unzip libxml2 libtinfo6 libz3-4) &
+          apt=$!
+          git clone -q --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git "$RUNNER_TEMP/sdks" &
+          sdks=$!
+          git clone -q --depth 1 --recursive --shallow-submodules https://github.com/theos/theos.git "$THEOS"
+          mkdir -p "$THEOS/toolchain" "$THEOS/sdks"
+          curl -fsSL --retry 3 https://github.com/L1ghtmann/llvm-project/releases/download/test-210562a/iOSToolchain-x86_64.tar.xz | tar -xJ -C "$THEOS/toolchain"
+          wait $sdks
+          git -C "$RUNNER_TEMP/sdks" sparse-checkout set iPhoneOS16.5.sdk
+          mv "$RUNNER_TEMP/sdks/iPhoneOS16.5.sdk" "$THEOS/sdks/"
+          wait $apt
+          test -x "$THEOS/toolchain/linux/iphone/bin/clang"
+      - name: Compile
+        run: |
+          mkdir -p out project
+          unzip -q project.zip -d project
+          cd project
+          set -o pipefail
+          make -k -j"$(nproc)" package FINALPACKAGE=1 messages=no @SCHEME@ 2>&1 | tee ../out/build.log
+      - name: Collect
+        if: always()
+        run: cp project/packages/*.deb out/ 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: result
+          path: out
+          retention-days: 1
+          if-no-files-found: ignore
+"""
+
+
+class GitHubError(Exception):
+    """A GitHub problem, worded for the AI and the user."""
+
+
+def github(client: httpx.Client, method: str, path: str, ok_missing: bool = False, **kw):
+    r = client.request(method, f"/repos/{GITHUB_REPO}{path}", **kw)
+    if r.status_code == 404 and ok_missing:
+        return None
+    if r.status_code >= 400:
+        tip = {401: "GITHUB_TOKEN is wrong or expired.",
+               403: "The token needs read and write access to Contents, Workflows and Actions.",
+               404: "GITHUB_REPO is wrong or the token has no access to it.",
+               409: "The repository is empty. Add a README first."}.get(r.status_code, "")
+        raise GitHubError(f"GITHUB ERROR {r.status_code} ({method} {path.split('?')[0]}): {r.text[:200]} {tip}")
+    return r.json() if r.content else {}
+
+
+def compiler_errors(log_text: str) -> str:
+    """The error lines first, because a long log is cut, then the end of the log."""
+    lines = ANSI.sub("", log_text).splitlines()
+    out, seen = [], set()
+    for i, line in enumerate(lines):
+        if re.search(r"\b(fatal )?error:|undefined symbol|Undefined symbols|\*\*\* ", line) and line not in seen:
+            seen.add(line)
+            out += lines[i:i + 3]
+            if len(seen) >= 25:
+                break
+    return clip("\n".join(out), 6000) + "\n--- end of the log ---\n" + "\n".join(lines)[-2500:]
+
+
+def tool_build_on_github(args: dict, ws: Path, outbox: list) -> str:
+    if not GITHUB_ON:
+        return "GitHub builds are not set up. The bot owner must set GITHUB_TOKEN and GITHUB_REPO in Render."
+    proj, problem = prepare_project(args, ws)
+    if problem:
+        return problem
+    job = JOBS.get(ws.name)
+    branch = f"build-{uuid.uuid4().hex[:12]}"
+    scheme = "" if args.get("scheme") == "rootful" else "THEOS_PACKAGE_SCHEME=rootless"
+    auth = {"Authorization": f"Bearer {GITHUB_TOKEN}", "Accept": "application/vnd.github+json", "User-Agent": "tweak-builder"}
+
+    def tell(text: str) -> None:
+        if job:
+            job.detail = text
+
+    def stopped() -> bool:
+        return JOBS.get(ws.name) is not job
+
+    with httpx.Client(base_url=GITHUB_API, headers=auth, timeout=60, follow_redirects=True,
+                      transport=httpx.HTTPTransport(retries=2)) as client:
+        try:
+            if not github(client, "GET", "").get("private"):  # never publish the user's code
+                raise GitHubError(f"GITHUB ERROR: {GITHUB_REPO} is public. Builds need a private repository.")
+            tell("Uploading to GitHub")
+            with tempfile.TemporaryFile() as tmp:
+                with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
+                    for f in ws_files(proj):
+                        name = f.relative_to(proj.resolve())
+                        if name.parts[0] != "packages":
+                            z.write(f, str(name))
+                if tmp.tell() > 30 * MB:
+                    return "The project is too big to upload (over 30MB zipped). Remove files that are not needed for the build."
+                tmp.seek(0)
+                blob = github(client, "POST", "/git/blobs",
+                              json={"content": base64.b64encode(tmp.read()).decode(), "encoding": "base64"})["sha"]
+            tree = github(client, "POST", "/git/trees", json={"tree": [
+                {"path": "project.zip", "mode": "100644", "type": "blob", "sha": blob},
+                {"path": ".github/workflows/build.yml", "mode": "100644", "type": "blob",
+                 "content": GITHUB_WORKFLOW.replace("@SCHEME@", scheme)}]})["sha"]
+            commit = github(client, "POST", "/git/commits", json={"message": "Build", "tree": tree, "parents": []})["sha"]
+            github(client, "POST", "/git/refs", json={"ref": f"refs/heads/{branch}", "sha": commit})
+            try:
+                return github_result(client, commit, proj, ws, outbox, tell, stopped)
+            finally:
+                try:
+                    github(client, "DELETE", f"/git/refs/heads/{branch}", ok_missing=True)
+                except Exception as e:
+                    log.warning("could not delete the build branch: %s", type(e).__name__)
+        except GitHubError as e:
+            return str(e)
+
+
+def github_result(client, commit: str, proj: Path, ws: Path, outbox: list, tell, stopped) -> str:
+    """Waits for the build of this commit and fetches its log and packages."""
+    started, run = time.time(), None
+    tell("Waiting for GitHub")
+    while not (run and run["status"] == "completed"):
+        late = time.time() - started > (GITHUB_TIMEOUT if run else 180)
+        if stopped() or late:
+            if run:
+                github(client, "POST", f"/actions/runs/{run['id']}/cancel", ok_missing=True)
+            if stopped():
+                return "Stopped by the user."
+            raise GitHubError("GITHUB ERROR: the build took too long." if run else
+                              "GITHUB ERROR: the build did not start. Check that Actions are enabled in the repository.")
+        time.sleep(GITHUB_POLL)
+        try:
+            runs = github(client, "GET", f"/actions/runs?head_sha={commit}")["workflow_runs"]
+        except httpx.TransportError:
+            continue  # a short network problem must not lose the build
+        run = runs[0] if runs else None
+        if run:
+            tell("Queued on GitHub" if run["status"] == "queued" else "Compiling on GitHub")
+    artifacts = github(client, "GET", f"/actions/runs/{run['id']}/artifacts")["artifacts"]
+    text, debs = "", []
+    if artifacts:
+        with tempfile.TemporaryFile() as tmp:
+            with client.stream("GET", f"/repos/{GITHUB_REPO}/actions/artifacts/{artifacts[0]['id']}/zip") as r:
+                if r.status_code != 200:
+                    raise GitHubError(f"GITHUB ERROR {r.status_code}: could not download the result.")
+                for chunk in r.iter_bytes():
+                    tmp.write(chunk)
+            with zipfile.ZipFile(tmp) as z:
+                for info in z.infolist():
+                    if info.filename == "build.log":
+                        with z.open(info) as f:
+                            text = f.read(20 * MB).decode("utf-8", "replace")
+                    elif info.filename.endswith(".deb"):
+                        p = safe_path(ws, str(proj.relative_to(ws.resolve()) / "packages" / Path(info.filename).name))
+                        p.parent.mkdir(parents=True, exist_ok=True)
+                        with z.open(info) as a, open(p, "wb") as b:
+                            shutil.copyfileobj(a, b)
+                        own(ws, p)
+                        debs.append(p)
+    if run["conclusion"] == "success" and debs:
+        outbox.extend(debs)
+        return f"BUILD OK on GitHub, queued to be sent: {', '.join(d.name for d in debs)}\n{text[-1500:]}"
+    if not text:
+        raise GitHubError(f"GITHUB ERROR: the build ended ({run['conclusion']}) before compiling. This is not a problem in the code. "
+                          f"See {run['html_url']}")
+    return ("BUILD FAILED on GitHub. Fix these errors in the files, then call build_on_github again with only project.\n"
+            + compiler_errors(text))
 
 
 def strip_html(t: str) -> str:
@@ -454,6 +728,8 @@ def exec_tool(name: str, args: dict, ws: Path, outbox: list) -> str:
             return f"Created {zname} with {len(files)} files and queued it to be sent to the user"
         if name == "build_tweak":
             return tool_build_tweak(args, ws, outbox)
+        if name == "build_on_github":
+            return tool_build_on_github(args, ws, outbox)
         if name == "edit_file":
             p = safe_path(ws, args["name"])
             text = p.read_text(encoding="utf-8")
@@ -604,6 +880,7 @@ async def call_llm(messages: list, order: list[str], job=None):
 
 VERBS = {"create_file": "Writing", "edit_file": "Editing", "read_file": "Reading", "send_file": "Sending",
          "send_zip": "Zipping", "list_files": "Looking at the workspace", "build_tweak": "🔨 Building",
+         "build_on_github": "☁️ Building on GitHub",
          "run_shell": "Running:", "run_python": "Running Python", "web_search": "Searching:", "web_fetch": "Opening"}
 
 
@@ -613,7 +890,23 @@ def describe(name: str, args: dict) -> str:
     return f"{VERBS.get(name, name)} {first[:80]}{'…' if len(first) > 80 else ''}".strip()
 
 
-async def run_agent(chat_id: int, user_text: str, job: Job, outbox: list) -> str:
+HEAVY = re.compile(r"\b(make|clang\S*|gcc|g\+\+|swiftc?|r2|rabin2|ipsw|class-dump)\b")
+
+
+def is_heavy(name: str, args: dict) -> bool:
+    return name in ("build_tweak", "build_on_github", "run_python") or \
+        name == "run_shell" and bool(HEAVY.search(str(args.get("command", ""))))
+
+
+async def save_progress(bot, chat_id: int, job: Job) -> None:
+    """Before heavy work: if the server dies, the files and what was being done are not lost."""
+    if bot and chat_id in BUSY and time.time() - BACKUP_TIME.get(chat_id, 0) >= SAVE_EVERY:
+        BUSY[chat_id]["steps"] = job.summary()
+        BACKUP_TIME[chat_id] = time.time()
+        await asyncio.shield(backup(bot, chat_id))  # /stop must not cut an upload in half
+
+
+async def run_agent(chat_id: int, user_text: str, job: Job, outbox: list, bot=None) -> str:
     ws = workspace(chat_id)
     hist = HISTORY.setdefault(chat_id, [])
     messages = [{"role": "system", "content": SYSTEM_PROMPT}] + hist + [{"role": "user", "content": user_text}]
@@ -641,6 +934,8 @@ async def run_agent(chat_id: int, user_text: str, job: Job, outbox: list) -> str
                 assert isinstance(args, dict)
             except Exception:
                 return "Invalid JSON arguments, try again."
+            if is_heavy(fn["name"], args):
+                await save_progress(bot, chat_id, job)
             step = job.start(describe(fn["name"], args))
             t = time.time()
             result = await asyncio.to_thread(exec_tool, fn["name"], args, ws, outbox)
@@ -716,7 +1011,7 @@ def make_backup(chat_id: int, dest) -> tuple[str, int]:
     ws = workspace(chat_id)
     files = sorted(ws_files(ws), key=lambda f: -f.stat().st_mtime)
     state = {"history": HISTORY.get(chat_id, []), "model": CHAT_MODEL.get(chat_id, "auto"),
-             "sources": SOURCES.get(chat_id, {})}
+             "sources": SOURCES.get(chat_id, {}), "busy": BUSY.get(chat_id)}
     sig = hashlib.sha256((json.dumps(state) + repr([(str(f), f.stat().st_size, f.stat().st_mtime) for f in files])).encode())
     if BACKUP_SIG.get(chat_id) == sig.hexdigest():
         return "", 0
@@ -739,6 +1034,11 @@ def make_backup(chat_id: int, dest) -> tuple[str, int]:
 
 
 async def backup(bot, chat_id: int) -> None:
+    async with BACKUP_LOCKS.setdefault(chat_id, asyncio.Lock()):
+        await upload_backup(bot, chat_id)
+
+
+async def upload_backup(bot, chat_id: int) -> None:
     try:
         with tempfile.TemporaryFile() as tmp:
             sig, left_out = await asyncio.to_thread(make_backup, chat_id, tmp)
@@ -777,6 +1077,14 @@ def unpack_backup(chat_id: int, src) -> dict:
                 CHAT_MODEL[chat_id] = state.get("model", "auto")
                 SOURCES[chat_id] = state.get("sources", {})
                 refetch = state.get("refetch", {})
+                busy = state.get("busy")
+                if busy:
+                    INTERRUPTED[chat_id] = busy["text"]
+                    HISTORY[chat_id] = trim_history(HISTORY[chat_id] + [
+                        {"role": "user", "content": busy["text"] + busy.get("steps", "")},
+                        {"role": "assistant", "content": "(The server restarted before this job was finished. The files are as they "
+                                                         "were at the last save. If it was a big build, it may have used too much memory.)"}],
+                        MAX_HISTORY)
                 continue
             p = safe_path(ws, info.filename)
             p.parent.mkdir(parents=True, exist_ok=True)
@@ -1122,7 +1430,9 @@ async def do_request(bot, chat_id: int, text: str, message_id: int) -> bool:
     started = time.time()
     typer = asyncio.create_task(typing())
     updates = asyncio.create_task(live())
-    task = TASKS[chat_id] = asyncio.create_task(run_agent(chat_id, text, job, files))
+    BUSY[chat_id] = {"text": text}
+    BACKUP_TIME.pop(chat_id, None)
+    task = TASKS[chat_id] = asyncio.create_task(run_agent(chat_id, text, job, files, bot))
     try:
         await asyncio.wait({task})
     finally:
@@ -1131,6 +1441,7 @@ async def do_request(bot, chat_id: int, text: str, message_id: int) -> bool:
         await asyncio.gather(typer, updates, return_exceptions=True)
         TASKS.pop(chat_id, None)
         JOBS.pop(str(chat_id), None)
+        BUSY.pop(chat_id, None)
     err = None if task.cancelled() else task.exception()
     if task.cancelled():
         reply = "🛑 Stopped."
@@ -1258,7 +1569,14 @@ async def post_init(app):
     ])
     for uid in ALLOWED:
         try:
-            await app.bot.send_message(uid, "🟢 Server is awake, I'm ready.", reply_markup=MENU)
+            async with chat_lock(uid):
+                await ensure_restored(app.bot, uid)
+            text = "🟢 Server is awake, I'm ready."
+            cut = INTERRUPTED.pop(uid, None)
+            if cut:
+                text = ("⚠️ The server restarted while I was working on:\n"
+                        f"“{clip(cut, 300)}”\n\nYour files were saved. Say \"continue\" and I'll pick it up again.")
+            await app.bot.send_message(uid, text, reply_markup=MENU)
         except Exception as e:
             log.warning("could not tell %s that the bot is awake: %s", uid, e)
 

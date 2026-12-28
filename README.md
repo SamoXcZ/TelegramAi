@@ -22,8 +22,11 @@ It must run as a **Docker** service (Theos cannot be installed on Render's Pytho
 
 `API_RPM` is how many requests per minute your API allows (default 10, 0 = no limit). The bot waits when it is reached.
 
-Optional fallbacks: `GROQ_API_KEY`, `CEREBRAS_API_KEY`, `OPENROUTER_KEY`.
 The model must support tool calling, otherwise the bot can only chat.
+
+Optional, for big projects: `GITHUB_REPO` (a **private** repository with a README, e.g. `you/tweak-builds`) and `GITHUB_TOKEN`
+(a fine-grained token for only that repository, with read and write access to Contents, Workflows and Actions).
+The bot then compiles on GitHub Actions, reads the errors, fixes them and tries again.
 
 3. Suspend the old Python service. Two services with the same bot token fight over the webhook.
 
@@ -37,6 +40,8 @@ Never put keys in this repository. They only belong in Render's environment vari
 - Without `TG_API_ID` and `TG_API_HASH`, Telegram limits the bot to receiving 20MB and sending 50MB.
 - Free Render servers sleep when idle. Send /wake (or any message): the bot says when it is awake. They have little memory, so
   very large binaries may fail to analyze.
+- A command that would use up the server's memory is stopped, so the bot stays alive. If the server does restart during a job,
+  the bot tells you and "continue" picks it up from the last save.
 - The bot can compile tweaks but cannot run iOS code. Test on your own device.
 
 ## Safety

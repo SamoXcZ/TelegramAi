@@ -18,3 +18,7 @@ services:
         sync: false
       - key: TG_API_HASH
         sync: false
+      - key: GITHUB_REPO
+        sync: false
+      - key: GITHUB_TOKEN
+        sync: false

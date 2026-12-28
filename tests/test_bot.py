@@ -59,7 +59,7 @@ def pinned(data, fail=False):
 def restart():
     bot.API_CALLS.clear()
     for d in (bot.HISTORY, bot.CHAT_MODEL, bot.LOCKS, bot.TASKS, bot.UPLOADS, bot.COOLDOWN, bot.RESTORED,
-              bot.BACKUP_MSG, bot.BACKUP_SIG, bot.SOURCES):
+              bot.BACKUP_MSG, bot.BACKUP_SIG, bot.SOURCES, bot.BACKUP_TIME, bot.BACKUP_LOCKS, bot.BUSY, bot.INTERRUPTED):
         d.clear()
     shutil.rmtree(bot.workspace(CHAT))
 
@@ -373,6 +373,77 @@ def test_stop_ends_running_command(monkeypatch):
         await bot.cmd_stop(u, c); await job
     t = time.time(); asyncio.run(go())
     assert "🛑 Stopped." in b.texts and time.time() - t < 5 and not bot.PROCS[str(CHAT)]
+
+
+def test_crash_during_a_job_is_reported_and_remembered(monkeypatch):
+    ai(monkeypatch, lambda n, b: call(("create_file", {"name": "a.x", "content": "code"}),
+                                      ("run_shell", {"command": "true || make"})) if n == 1 else say("ok"))
+    b = FakeBot(); u, c, _ = update(b, text="build it"); saves = []
+    real = bot.upload_backup
+    async def spy(*a): await real(*a); saves.append(b.docs[b.pin][1])
+    monkeypatch.setattr(bot, "upload_backup", spy)
+    asyncio.run(bot.on_text(u, c))
+    assert len(saves) == 2                       # before the heavy command and at the end
+    async def cmds(x): pass
+    for data, crashed in zip(saves, (True, False)):
+        restart(); b2 = FakeBot(pinned(data)); b2.set_my_commands = cmds
+        asyncio.run(bot.post_init(NS(bot=b2)))
+        assert (bot.workspace(CHAT) / "a.x").read_text() == "code"
+        assert ("restarted while" in b2.texts[0] and "build it" in b2.texts[0]) == crashed
+        assert ("server restarted" in bot.HISTORY[CHAT][-1]["content"]) == crashed
+
+
+@pytest.mark.skipif(not Path("/proc/self/status").exists(), reason="needs Linux")
+def test_command_that_eats_memory_is_stopped(monkeypatch):
+    ws = bot.workspace(CHAT)
+    monkeypatch.setattr(bot, "total_memory", lambda: bot.used_memory("self") + bot.commands_memory() + 150 * bot.MB)
+    limit = bot.total_memory(); monkeypatch.setattr(bot, "total_memory", lambda: limit)
+    eat = "import time\nx = []\nfor _ in range(60): x.append(b'x' * 5_000_000); time.sleep(.05)\nprint('survived')"
+    r = bot.exec_tool("run_python", {"code": eat}, ws, [])
+    assert r.startswith("MEMORY LIMIT") and "survived" not in r
+    r = bot.exec_tool("run_python", {"code": "x = b'x' * 20_000_000; import time; time.sleep(1); print('fine')"}, ws, [])
+    assert "fine" in r and "MEMORY LIMIT" not in r
+
+
+def fake_github(monkeypatch, log_text, deb, conclusion, private=True):
+    asked = []
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as z:
+        z.writestr("build.log", log_text)
+        if deb: z.writestr("t.deb", b"DEB")
+    def h(req):
+        path = req.url.path.removeprefix("/repos/me/builds"); asked.append((req.method, path, req.content))
+        if path == "": return httpx.Response(200, json={"private": private})
+        if path.startswith("/git/"): return httpx.Response(201, json={"sha": "s" + path[-5:]})
+        if path == "/actions/runs":
+            done = sum(p == path for _, p, _ in asked) > 1
+            return httpx.Response(200, json={"workflow_runs": [{"id": 1, "html_url": "u", "conclusion": conclusion,
+                                                               "status": "completed" if done else "in_progress"}]})
+        if path.endswith("/artifacts"): return httpx.Response(200, json={"artifacts": [{"id": 5}]})
+        if path.endswith("/zip"): return httpx.Response(200, content=out.getvalue())
+        return httpx.Response(404)
+    monkeypatch.setattr(httpx, "HTTPTransport", lambda **k: httpx.MockTransport(h))
+    for k, v in dict(GITHUB_ON=True, GITHUB_TOKEN="gh-secret", GITHUB_REPO="me/builds", GITHUB_POLL=0).items():
+        monkeypatch.setattr(bot, k, v)
+    return asked
+
+
+def test_github_build_errors_come_back_then_the_deb_is_sent(monkeypatch):
+    ws, outbox = bot.workspace(CHAT), []
+    asked = fake_github(monkeypatch, "Tweak.x:3:1: error: oops\n" + "noise\n" * 5000, False, "failure")
+    r = bot.exec_tool("build_on_github", {"project": "P", "files": TWEAK}, ws, outbox)
+    assert r.startswith("BUILD FAILED") and "error: oops" in r and len(r) < 10000 and not outbox and "gh-secret" not in r
+    sent = zipfile.ZipFile(io.BytesIO(__import__("base64").b64decode(json.loads(asked[1][2])["content"])))
+    assert set(sent.namelist()) == set(TWEAK) and asked[-1][0] == "DELETE"
+    fake_github(monkeypatch, "done", True, "success")
+    r = bot.exec_tool("build_on_github", {"project": "P"}, ws, outbox)
+    assert r.startswith("BUILD OK") and outbox[0].read_bytes() == b"DEB"
+
+
+def test_github_never_uploads_to_a_public_repo(monkeypatch):
+    asked = fake_github(monkeypatch, "", False, "failure", private=False)
+    assert "public" in bot.exec_tool("build_on_github", {"project": "P", "files": TWEAK}, bot.workspace(CHAT), [])
+    assert len(asked) == 1
 
 
 @pytest.mark.skipif(not Path(bot.THEOS, "makefiles").is_dir(), reason="needs Theos")
