@@ -50,10 +50,8 @@ OPENROUTER_KEY = env_key("OPENROUTER_KEY")
 GROQ_KEY = env_key("GROQ_API_KEY")
 CEREBRAS_KEY = env_key("CEREBRAS_API_KEY")
 API_KEY = env_key("API_KEY")
-API_BASE = re.sub(r"/chat/completions$", "", env_key("API_BASE_URL").rstrip("/"))
-API_MODELS = [m.strip() for m in env_key("API_MODEL").split(",") if m.strip()]
-if bool(API_KEY) != bool(API_BASE):
-    raise SystemExit("API_KEY and API_BASE_URL must be set together.")
+API_BASE = re.sub(r"/chat/completions$", "", (env_key("API_BASE_URL") or "https://api.inferway.ai/v1").rstrip("/"))
+API_MODELS = [m.strip() for m in (env_key("API_MODEL") or "qwen/qwen4-35b-a3b-uncensored").split(",") if m.strip()]
 if not (API_KEY or GROQ_KEY or CEREBRAS_KEY or OPENROUTER_KEY):
     raise SystemExit("Set API_KEY + API_BASE_URL (or GROQ_API_KEY, CEREBRAS_API_KEY, OPENROUTER_KEY).")
 ALLOWED = set()
