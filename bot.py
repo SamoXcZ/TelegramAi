@@ -37,6 +37,7 @@ from telegram.ext import (
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("bot")
+logging.getLogger("httpx").setLevel(logging.WARNING)  # its log lines contain the bot token
 
 # ---------------- Config ----------------
 BOT_TOKEN = os.environ["BOT_TOKEN"]
@@ -475,12 +476,17 @@ async def call_llm(messages: list, order: list[str]):
             continue
         label = f"{prov}/{model.replace(':free', '')}"
         try:
-            r = await HTTP.post(
-                cfg["base"] + "/chat/completions",
-                headers={"Authorization": f"Bearer {cfg['key']}", "Content-Type": "application/json"},
-                json={"model": model, "messages": messages, "tools": TOOLS, "tool_choice": "auto"},
-                timeout=120,
-            )
+            for wait in (1.5, 3, 5, 0):
+                r = await HTTP.post(
+                    cfg["base"] + "/chat/completions",
+                    headers={"Authorization": f"Bearer {cfg['key']}", "Content-Type": "application/json"},
+                    json={"model": model, "messages": messages, "tools": TOOLS, "tool_choice": "auto"},
+                    timeout=120,
+                )
+                # some APIs allow one request at a time: wait for the previous one to end
+                if not (wait and r.status_code == 429 and "concurrency" in r.text):
+                    break
+                await asyncio.sleep(wait)
             if r.status_code != 200:
                 errors.append(f"{label}: {r.status_code} {r.text[:200]}")
                 if r.status_code == 401:
@@ -504,11 +510,10 @@ def describe(name: str, args: dict) -> str:
     return f"⚙️ {name} {str(what).splitlines()[0][:120] if what else ''}".strip()
 
 
-async def run_agent(chat_id: int, user_text: str, progress) -> tuple[str, list]:
+async def run_agent(chat_id: int, user_text: str, progress, outbox: list) -> str:
     ws = workspace(chat_id)
     hist = HISTORY.setdefault(chat_id, [])
     messages = [{"role": "system", "content": SYSTEM_PROMPT}] + hist + [{"role": "user", "content": user_text}]
-    outbox: list[Path] = []
 
     models = await free_models()
     chosen = CHAT_MODEL.get(chat_id, "auto")
@@ -554,7 +559,7 @@ async def run_agent(chat_id: int, user_text: str, progress) -> tuple[str, list]:
         hist.append({"role": "user", "content": user_text})
         hist.append({"role": "assistant", "content": final or "(done)"})
         HISTORY[chat_id] = trim_history(hist, MAX_HISTORY)
-    return final, outbox
+    return final
 
 
 # ---------------- Big files (Telegram's own protocol, no 20MB limit) ----------------
@@ -867,8 +872,10 @@ async def do_request(bot, chat_id: int, text: str):
     uploads = UPLOADS.pop(chat_id, [])
     if uploads:
         text = f"[Files the user just uploaded to the workspace: {', '.join(uploads)}]\n{text}"
+    files: list[Path] = []  # filled while the job runs, so finished files are sent even if it fails later
+    started = time.time()
     typer = asyncio.create_task(typing())
-    task = TASKS[chat_id] = asyncio.create_task(run_agent(chat_id, text, progress))
+    task = TASKS[chat_id] = asyncio.create_task(run_agent(chat_id, text, progress, files))
     try:
         await asyncio.wait({task})
     finally:
@@ -879,16 +886,18 @@ async def do_request(bot, chat_id: int, text: str):
             await bot.delete_message(chat_id, status["id"])
         except Exception:
             pass
+    err = None if task.cancelled() else task.exception()
     if task.cancelled():
-        return await bot.send_message(chat_id, "🛑 Stopped.")
-    err = task.exception()
-    if isinstance(err, LLMError):
-        return await send_long(bot, chat_id, f"AI error details:\n\n{err}")
-    if err:
+        reply = "🛑 Stopped."
+    elif isinstance(err, LLMError):
+        reply = f"AI error details:\n\n{err}"
+    elif err:
         log.error("agent failed", exc_info=err)
-        return await send_long(bot, chat_id, f"Error: {type(err).__name__}: {err}")
-
-    reply, files = task.result()
+        reply = f"Error: {type(err).__name__}: {err}"
+    else:
+        reply = task.result()
+    log.info("job ended after %.0fs: %s, %d file(s)", time.time() - started,
+             "stopped" if task.cancelled() else type(err).__name__ if err else "ok", len(files))
     if reply:
         await send_long(bot, chat_id, reply)
     for p in dict.fromkeys(files):

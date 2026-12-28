@@ -110,6 +110,21 @@ def test_fallback_then_failed_model_is_skipped(monkeypatch):
     assert [s[1]["model"] for s in seen] == ["m1", "m2", "m2"]
 
 
+def test_waits_when_api_allows_one_request(monkeypatch):
+    async def fast(_): pass
+    monkeypatch.setattr(bot.asyncio, "sleep", fast)
+    seen = ai(monkeypatch, lambda n, b: httpx.Response(429, text="concurrency_limit") if n < 3 else say("ok"))
+    msg, used = asyncio.run(bot.call_llm([], ["api|m1", "api|m2"]))
+    assert msg["content"] == "ok" and used == "api|m1" and len(seen) == 3
+
+
+def test_finished_files_are_sent_even_if_the_ai_fails(monkeypatch):
+    ai(monkeypatch, lambda n, b: call(("create_file", {"name": "a", "content": "hi"}), ("send_file", {"name": "a"}))
+       if n == 1 else httpx.Response(500, text="down"))
+    b = FakeBot(); u, c, _ = update(b, text="go"); asyncio.run(bot.on_text(u, c))
+    assert "AI error" in b.texts[-1] and ("a", b"hi") in b.docs.values()
+
+
 def test_strangers_are_refused(monkeypatch):
     seen = ai(monkeypatch, lambda n, b: say("no"))
     u, c, replies = update(FakeBot(), text="hi"); u.effective_user.id = 666
