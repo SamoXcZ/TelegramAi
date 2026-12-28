@@ -26,8 +26,5 @@ jobs:
           import pytest
           sys.exit(pytest.main(["-q", "-p", "no:cacheprovider", "tests", "-k", "real_tweak"]))
           PY
-          run() { timeout 60 docker run --rm --name "$1" -v "$PWD/run.py:/app/run.py:ro" -v "$PWD/tests:/app/tests:ro" "${@:2}"; }
-          (run without --entrypoint python bot run.py > without.log 2>&1; echo "WITHOUT tini: exit $? (124 = hung)" > without.txt; docker kill without >/dev/null 2>&1 || true) &
-          run with bot python run.py; echo "WITH tini: exit $?"
-          wait; cat without.txt; tail -5 without.log
+          timeout -k 5 120 docker run --rm -v "$PWD/run.py:/app/run.py:ro" -v "$PWD/tests:/app/tests:ro" bot python run.py
       - run: docker image ls bot

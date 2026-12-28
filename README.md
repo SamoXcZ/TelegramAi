@@ -29,6 +29,7 @@ Never put keys in this repository. They only belong in Render's environment vari
 
 ## Good to know
 
+- Reply to any message or file (yours or the bot's) and say "do this now": the bot knows which one you mean.
 - The workspace and memory are backed up to one pinned file in your chat and restored after a restart.
   Keep it pinned. The limit is about 20MB; newest files go first and the bot warns you if something doesn't fit.
 - Without `TG_API_ID` and `TG_API_HASH`, Telegram limits the bot to receiving 20MB and sending 50MB.

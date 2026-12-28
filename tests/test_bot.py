@@ -32,11 +32,12 @@ class FakeBot:
 
     def __init__(self, pinned=None):
         self.pinned, self.texts, self.docs, self.mid, self.edits = pinned, [], {}, 100, []
+        self.reactions = []
 
     async def send_message(self, chat, text, **k):
         self.mid += 1; self.texts.append(text); return NS(message_id=self.mid)
     async def edit_message_text(self, text, *a, **k): self.edits.append(text)
-    async def delete_message(self, *a): pass
+    async def set_message_reaction(self, chat, mid, emoji): self.reactions.append(emoji)
     async def send_chat_action(self, *a): pass
     async def send_document(self, chat, f, filename=None, **k):
         self.mid += 1; self.docs[self.mid] = (filename, f if isinstance(f, bytes) else f.read())
@@ -87,7 +88,7 @@ def update(b, **msg):
     replies = []
     async def reply_text(t, **k): replies.append(t)
     m = NS(**{**dict(document=None, video=None, audio=None, voice=None, photo=(), caption=None, text=None,
-                     message_id=9), **msg}, reply_text=reply_text)
+                     message_id=9, reply_to_message=None, quote=None), **msg}, reply_text=reply_text)
     return NS(message=m, effective_message=m, effective_user=NS(id=CHAT), effective_chat=NS(id=CHAT)), NS(bot=b), replies
 
 
@@ -157,6 +158,64 @@ def test_plain_chat_shows_no_progress_message(monkeypatch):
     asyncio.run(bot.on_text(u, c)); assert b.texts == ["hello"]
 
 
+def old(uid, mid=5, **k):
+    return NS(**{**dict(document=None, video=None, audio=None, voice=None, photo=(), caption=None, text=None,
+                        message_id=mid, from_user=NS(id=uid)), **k})
+
+
+def test_reply_to_own_message_and_quote(monkeypatch):
+    seen = ai(monkeypatch, lambda n, b: say("ok")); b = FakeBot()
+    u, c, _ = update(b, text="do this now", reply_to_message=old(CHAT, text="make a tweak that hides the dock"),
+                     quote=NS(text="hides the dock"))
+    asyncio.run(bot.on_text(u, c)); sent = seen[0][1]["messages"][-1]["content"]
+    assert "their own earlier message" in sent and "make a tweak that hides the dock" in sent
+    assert "highlighted" in sent and sent.endswith("do this now") and b.reactions == ["👀", "👍"]
+
+
+def test_reply_to_files(monkeypatch):
+    seen = ai(monkeypatch, lambda n, b: say("ok")); b = FakeBot(); got = []
+    async def dl(p): got.append(1); Path(p).write_bytes(b"x")
+    async def get_file(): return NS(download_to_drive=dl)
+    bot.write_text(bot.workspace(CHAT), "T/packages/t.deb", "x")
+    def ask(name, uid):
+        bot.LOCKS.clear()
+        u, c, _ = update(b, text="use this", reply_to_message=old(uid, document=NS(file_size=1, file_name=name, get_file=get_file)))
+        asyncio.run(bot.on_text(u, c)); return seen[-1][1]["messages"][-1]["content"]
+    r = ask("t.deb", 7); assert "your own earlier" in r and "as: T/packages/t.deb" in r and not got
+    assert "as: old.dylib" in ask("old.dylib", CHAT) and got == [1]
+    ask("old.dylib", CHAT); assert got == [1]
+
+
+def test_stopped_job_is_remembered(monkeypatch):
+    ai(monkeypatch, lambda n, b: httpx.Response(500, text="down")); b = FakeBot()
+    u, c, _ = update(b, text="build X"); asyncio.run(bot.on_text(u, c))
+    assert bot.HISTORY[CHAT][0]["content"] == "build X" and "error" in bot.HISTORY[CHAT][1]["content"]
+
+
+def test_formatting():
+    h = bot.to_html("# Hi **you**\n- a **b** `x<y`\n[l](https://a.b/?q=1&r=2) <i>\n```objc\nif (a < b) **p\n```")
+    assert "<b>Hi you</b>" in h and "• a <b>b</b> <code>x&lt;y</code>" in h and "&lt;i&gt;" in h
+    assert '<a href="https://a.b/?q=1&amp;r=2">l</a>' in h
+    assert '<pre><code class="language-objc">if (a &lt; b) **p</code></pre>' in h
+    parts = bot.split_md("```c\n" + "int a;\n" * 1500 + "```\nend")
+    assert len(parts) > 2 and all(len(p) < 3600 and p.count("```") % 2 == 0 for p in parts)
+    assert sum(p.count("int a;") for p in parts) == 1500
+
+
+def test_buttons(monkeypatch):
+    b = FakeBot(); bot.write_text(bot.workspace(CHAT), "d/a.txt", "hi"); u, c, _ = update(b)
+    kb = []
+    async def reply(t, reply_markup=None, **k): kb.append(reply_markup)
+    async def answer(t=None): kb.append(t)
+    u.effective_message.reply_text = reply
+    asyncio.run(bot.cmd_files(u, c)); data = kb[0].inline_keyboard[0][0].callback_data
+    def tap(d, uid=CHAT):
+        u.callback_query = NS(data=d, from_user=NS(id=uid), answer=answer); asyncio.run(bot.on_callback(u, c))
+    tap(data, 666); assert kb[-1] == "Not allowed" and not b.docs
+    tap(data); assert ("a.txt", b"hi") in b.docs.values()
+    tap("stop"); assert kb[-1] == "Nothing is running"
+
+
 def test_strangers_are_refused(monkeypatch):
     seen = ai(monkeypatch, lambda n, b: say("no"))
     u, c, replies = update(FakeBot(), text="hi"); u.effective_user.id = 666
@@ -185,7 +244,7 @@ def test_files_and_memory_survive_restart(monkeypatch):
     restart()
     b2 = FakeBot(pinned(data)); asyncio.run(bot.ensure_restored(b2, CHAT))
     assert (bot.workspace(CHAT) / "src/k.txt").read_text() == "keep"
-    assert bot.HISTORY[CHAT][0]["content"] == "save" and bot.BACKUP_MSG[CHAT] == 55
+    assert bot.HISTORY[CHAT][0]["content"].startswith("save\n[Steps done for this: ✅ Writing src/k.txt") and bot.BACKUP_MSG[CHAT] == 55
 
 
 def test_failed_restore_never_overwrites_the_old_backup():
