@@ -18,4 +18,16 @@ jobs:
         run: |
           docker run --rm -m 512m --memory-swap 512m -v "$PWD/tests:/app/tests:ro" bot sh -ec '
             pip install -q pytest; python -m pytest -q -p no:cacheprovider tests'
+      - name: Tweak build with Python started the way Render starts it
+        run: |
+          cat > run.py <<'PY'
+          import subprocess, sys
+          subprocess.run([sys.executable, "-m", "pip", "install", "-q", "pytest"], check=True)
+          import pytest
+          sys.exit(pytest.main(["-q", "-p", "no:cacheprovider", "tests", "-k", "real_tweak"]))
+          PY
+          run() { timeout 60 docker run --rm --name "$1" -v "$PWD/run.py:/app/run.py:ro" -v "$PWD/tests:/app/tests:ro" "${@:2}"; }
+          (run without --entrypoint python bot run.py > without.log 2>&1; echo "WITHOUT tini: exit $? (124 = hung)" > without.txt; docker kill without >/dev/null 2>&1 || true) &
+          run with bot python run.py; echo "WITH tini: exit $?"
+          wait; cat without.txt; tail -5 without.log
       - run: docker image ls bot

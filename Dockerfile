@@ -2,7 +2,7 @@ FROM python:3.12-slim-bookworm
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       build-essential fakeroot rsync curl ca-certificates perl git zip unzip p7zip-full xz-utils \
-      libxml2 libtinfo6 libz3-4 file jq dpkg-dev procps \
+      libxml2 libtinfo6 libz3-4 file jq dpkg-dev procps tini \
   && rm -rf /var/lib/apt/lists/*
 
 # Reverse-engineering tools (fixed versions, checksums verified)
@@ -37,4 +37,6 @@ COPY bot.py .
 # The bot is root; commands the AI runs use this account, so they can't read the bot's keys.
 RUN useradd --create-home agent
 ENV RUN_AS_USER=agent PYTHONUNBUFFERED=1
+# tini cleans up finished background processes. Without it fakeroot (used to package tweaks) waits forever.
+ENTRYPOINT ["tini", "--"]
 CMD ["python", "bot.py"]
