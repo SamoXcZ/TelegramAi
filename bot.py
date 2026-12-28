@@ -1,6 +1,6 @@
 """
 Telegram AI agent with a workspace.
-- Any OpenAI-compatible API (API_BASE_URL + API_KEY), with Groq/Cerebras/OpenRouter as fallbacks
+- Inferway API (OpenAI-compatible, free tier: qwen/qwen4-35b-a3b-uncensored)
 - Tools: create/edit/read/list/send files, build Theos tweaks, run Python/shell, web search
 - The workspace is backed up to a pinned Telegram message, so it survives Render restarts
 - Commands: /start /help /wake /new /stop /model /files /getfile /wipe
@@ -46,14 +46,11 @@ def env_key(name: str) -> str:
     return os.environ.get(name, "").strip().strip("\"'").strip()
 
 
-OPENROUTER_KEY = env_key("OPENROUTER_KEY")
-GROQ_KEY = env_key("GROQ_API_KEY")
-CEREBRAS_KEY = env_key("CEREBRAS_API_KEY")
 API_KEY = env_key("API_KEY")
 API_BASE = re.sub(r"/chat/completions$", "", (env_key("API_BASE_URL") or "https://api.inferway.ai/v1").rstrip("/"))
 API_MODELS = [m.strip() for m in (env_key("API_MODEL") or "qwen/qwen4-35b-a3b-uncensored").split(",") if m.strip()]
-if not (API_KEY or GROQ_KEY or CEREBRAS_KEY or OPENROUTER_KEY):
-    raise SystemExit("Set API_KEY + API_BASE_URL (or GROQ_API_KEY, CEREBRAS_API_KEY, OPENROUTER_KEY).")
+if not API_KEY:
+    raise SystemExit("Set API_KEY (Inferway API key).")
 ALLOWED = set()
 for part in os.environ.get("ALLOWED_USERS", "").split(","):
     part = part.strip()
@@ -84,33 +81,11 @@ STATE_NAME = ".bot_state.json"
 SKIP_DIRS = {".theos", "__pycache__", "node_modules", ".cache"}
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36"
 
-PREFERRED = [
-    "z-ai/glm-5.3:free",
-    "nvidia/nemotron-3-ultra-550b-a55b:free",
-    "nvidia/nemotron-3.5-super-vl:free",
-    "google/gemma-4-31b-it:free",
-]
-
-# Providers are tried in this order: your own API, Groq, Cerebras, OpenRouter.
-PROVIDERS = {}
-if API_KEY:
-    PROVIDERS["api"] = {"base": API_BASE, "key": API_KEY, "limit": 4, "pref": API_MODELS}
-if GROQ_KEY:
-    PROVIDERS["groq"] = {
-        "base": "https://api.groq.com/openai/v1", "key": GROQ_KEY, "limit": 4,
-        "pref": ["openai/gpt-oss-120b", "llama-3.3-70b-versatile", "qwen/qwen3-32b",
-                 "openai/gpt-oss-20b", "llama-3.1-8b-instant"],
-    }
-if CEREBRAS_KEY:
-    PROVIDERS["cerebras"] = {
-        "base": "https://api.cerebras.ai/v1", "key": CEREBRAS_KEY, "limit": 3,
-        "pref": ["gpt-oss-120b", "llama-3.3-70b", "qwen-3-235b-a22b-instruct-2507", "llama3.1-8b"],
-    }
-if OPENROUTER_KEY:
-    PROVIDERS["openrouter"] = {
-        "base": "https://openrouter.ai/api/v1", "key": OPENROUTER_KEY, "limit": 4, "pref": PREFERRED,
-    }
-SKIP_MODELS = ("whisper", "guard", "tts", "orpheus", "playai", "allam", "embed", "safeguard")
+PROVIDERS = {
+    "api": {"base": API_BASE, "key": API_KEY, "limit": 6, "pref": API_MODELS},
+}
+SKIP_MODELS = ("whisper", "guard", "tts", "orpheus", "playai", "allam", "embed", "safeguard",
+               "wan", "seedance", "minimax-h", "happywan", "magi")
 
 SYSTEM_PROMPT = """You are a capable AI agent inside a Telegram bot. You have a private workspace (a folder on a Linux server) and tools.
 Rules:
@@ -528,26 +503,22 @@ class LLMError(Exception):
 
 
 async def provider_models(name: str, cfg: dict) -> list[str]:
-    if name == "api" and cfg["pref"]:
-        return cfg["pref"]  # you chose the models yourself, no need to ask
+    if cfg["pref"]:
+        return cfg["pref"]
     ids = []
     try:
         r = await HTTP.get(cfg["base"] + "/models", headers={"Authorization": f"Bearer {cfg['key']}"}, timeout=15)
         data = r.json()["data"]
-        if name == "openrouter":
-            data = [m for m in data
-                    if m["id"].endswith(":free") and "tools" in (m.get("supported_parameters") or [])]
-            data.sort(key=lambda m: -(m.get("context_length") or 0))
-        ids = [m["id"] for m in data if not any(s in m["id"].lower() for s in SKIP_MODELS)]
+        data = [m for m in data if m.get("id") and not any(s in m["id"].lower() for s in SKIP_MODELS)]
+        data.sort(key=lambda m: -(m.get("context_length") or 0))
+        ids = [m["id"] for m in data]
     except Exception as e:
         log.warning("%s model list failed: %s", name, e)
-    pref = cfg["pref"]
-    ordered = ([m for m in pref if m in ids] + [m for m in ids if m not in pref]) if ids else list(pref)
-    return ordered[:cfg["limit"]]
+    return ids[:cfg["limit"]] if ids else list(cfg["pref"])
 
 
 async def free_models() -> list[str]:
-    """Returns entries like 'groq|openai/gpt-oss-120b', fastest provider first."""
+    """Returns entries like 'api|qwen/qwen4-35b-a3b-uncensored'."""
     if _models_cache["list"] and time.time() - _models_cache["t"] < 6 * 3600:
         return _models_cache["list"]
     lst = []
@@ -588,7 +559,7 @@ async def call_llm(messages: list, order: list[str], job=None):
         cfg = PROVIDERS.get(prov)
         if not cfg or prov in bad:
             continue
-        label = f"{prov}/{model.replace(':free', '')}"
+        label = f"{prov}/{model}"
         t = time.time()
         try:
             for wait in (1.5, 3, 5, 0):
@@ -1036,7 +1007,7 @@ async def cmd_model(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     for m in models[:10]:
         if len(m) > 60:
             continue
-        label = m.replace("|", ": ").replace(":free", "")
+        label = m.split("|", 1)[-1]
         rows.append([InlineKeyboardButton(("✅ " if m == cur else "") + label, callback_data="m:" + m)])
     await update.effective_message.reply_text("🤖 Choose a model:", reply_markup=InlineKeyboardMarkup(rows))
 
