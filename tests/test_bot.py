@@ -324,11 +324,25 @@ def test_big_file_is_sent_directly(monkeypatch):
     assert client.sent == ["out.ipa"] and not b.docs
 
 
+async def start(b):
+    await bot.post_init(NS(bot=b)); await bot._greeting["task"]
+
+
+def test_start_does_not_wait_for_the_restore(monkeypatch):
+    async def slow(*a): await asyncio.sleep(30)
+    monkeypatch.setattr(bot, "ensure_restored", slow)
+    b = FakeBot()
+    async def cmds(x): pass
+    b.set_my_commands = cmds
+    async def go(): await bot.post_init(NS(bot=b)); await bot.post_stop(None)
+    t = time.time(); asyncio.run(go()); assert time.time() - t < 2
+
+
 def test_wake_message_on_start_and_command():
     b = FakeBot()
     async def cmds(x): pass
     b.set_my_commands = cmds
-    asyncio.run(bot.post_init(NS(bot=b)))
+    asyncio.run(start(b))
     assert "awake" in b.texts[0]
     u, c, replies = update(b, text="/wake"); asyncio.run(bot.cmd_wake(u, c))
     assert "awake" in replies[0]
@@ -387,7 +401,7 @@ def test_crash_during_a_job_is_reported_and_remembered(monkeypatch):
     async def cmds(x): pass
     for data, crashed in zip(saves, (True, False)):
         restart(); b2 = FakeBot(pinned(data)); b2.set_my_commands = cmds
-        asyncio.run(bot.post_init(NS(bot=b2)))
+        asyncio.run(start(b2))
         assert (bot.workspace(CHAT) / "a.x").read_text() == "code"
         assert ("restarted while" in b2.texts[0] and "build it" in b2.texts[0]) == crashed
         assert ("server restarted" in bot.HISTORY[CHAT][-1]["content"]) == crashed

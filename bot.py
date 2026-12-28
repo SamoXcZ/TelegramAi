@@ -1568,18 +1568,32 @@ async def post_init(app):
         BotCommand("wipe", "Delete all workspace files"),
         BotCommand("help", "Help"),
     ])
+    # In the background: the web port must open at once, or the host thinks the start failed.
+    _greeting["task"] = asyncio.create_task(greet(app.bot))
+
+
+_greeting: dict = {"task": None}
+
+
+async def greet(bot) -> None:
+    """Brings the files back and tells the users that the bot is awake."""
     for uid in ALLOWED:
         try:
             async with chat_lock(uid):
-                await ensure_restored(app.bot, uid)
+                await ensure_restored(bot, uid)
             text = "🟢 Server is awake, I'm ready."
             cut = INTERRUPTED.pop(uid, None)
             if cut:
                 text = ("⚠️ The server restarted while I was working on:\n"
                         f"“{clip(cut, 300)}”\n\nYour files were saved. Say \"continue\" and I'll pick it up again.")
-            await app.bot.send_message(uid, text, reply_markup=MENU)
+            await bot.send_message(uid, text, reply_markup=MENU)
         except Exception as e:
             log.warning("could not tell %s that the bot is awake: %s", uid, e)
+
+
+async def post_stop(app):
+    if _greeting["task"]:
+        _greeting["task"].cancel()  # must end before the connection to Telegram is closed
 
 
 async def post_shutdown(app):
@@ -1592,7 +1606,7 @@ def main():
     asyncio.set_event_loop(asyncio.new_event_loop())
     if not ALLOWED:
         log.warning("ALLOWED_USERS is empty: the bot will refuse everyone and show their Telegram ID.")
-    app = ApplicationBuilder().token(BOT_TOKEN).concurrent_updates(True).post_init(post_init).post_shutdown(post_shutdown).build()
+    app = ApplicationBuilder().token(BOT_TOKEN).concurrent_updates(True).post_init(post_init).post_stop(post_stop).post_shutdown(post_shutdown).build()
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_start))
     app.add_handler(CommandHandler(["new", "reset"], cmd_new))
