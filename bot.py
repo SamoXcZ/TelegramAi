@@ -62,6 +62,7 @@ for part in os.environ.get("ALLOWED_USERS", "").split(","):
 WORKSPACE_ROOT = Path(os.environ.get("WORKSPACE_DIR", "/tmp/workspace"))
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET") or hashlib.sha256(BOT_TOKEN.encode()).hexdigest()[:32]
 MAX_STEPS = int(os.environ.get("MAX_STEPS", "30"))        # max tool-use rounds per message
+FIX_STEPS = int(os.environ.get("FIX_STEPS", "120"))       # the same while a build is failing and being fixed
 LLM_TIMEOUT = int(os.environ.get("LLM_TIMEOUT", "90"))    # seconds to wait for one AI reply, then the next model is tried
 API_RPM = int(os.environ.get("API_RPM", "10"))    # requests per minute your own API allows, 0 = no limit
 MAX_HISTORY = 20        # messages remembered per chat
@@ -272,7 +273,7 @@ def clip(text: str, n: int = 3500) -> str:
     return text if len(text) <= n else text[:n] + f"\n...[cut, {len(text) - n} more chars]"
 
 
-def compact(messages: list, limit: int = 160_000, keep: int = 8) -> None:
+def compact(messages: list, limit: int = 100_000, keep: int = 8) -> None:
     """Shorten old tool results in long jobs, so requests stay fast and fit the model."""
     if sum(len(str(m.get("content"))) + len(str(m.get("tool_calls") or "")) for m in messages) > limit:
         for m in messages[:-keep]:
@@ -472,6 +473,27 @@ def prepare_project(args: dict, ws: Path) -> tuple[Path, str]:
     return proj, ""
 
 
+def error_places(text: str, proj: Path) -> str:
+    """The source code around each compiler error, so the AI sees what it has to fix."""
+    root, out, seen = proj.resolve(), [], set()
+    for path, line in re.findall(r"^(\S[^:\n]*):(\d+):\d+: (?:fatal )?error:", ANSI.sub("", text), re.M):
+        path = path.split("/project/", 1)[-1] if path.startswith("/home/runner/") else path
+        n = int(line)
+        try:
+            f = safe_path(root, path)
+            if any(f == g and abs(n - m) < 5 for g, m in seen) or not f.is_file():
+                continue
+            lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
+        except (ValueError, OSError):
+            continue
+        seen.add((f, n))
+        part = [f"{'>>' if i == n else '  '} {i}: {lines[i - 1][:200]}" for i in range(max(1, n - 5), min(len(lines), n + 5) + 1)]
+        out.append(f"{f.relative_to(root)} (>> marks line {n}):\n" + "\n".join(part))
+        if len(out) >= 6:
+            break
+    return "\n--- code at the errors ---\n" + "\n\n".join(out) if out else ""
+
+
 def tool_build_tweak(args: dict, ws: Path, outbox: list) -> str:
     proj, problem = prepare_project(args, ws)
     if problem:
@@ -491,8 +513,11 @@ def tool_build_tweak(args: dict, ws: Path, outbox: list) -> str:
 
     watch("")
     code, out = run_proc(cmd, ws, shell=False, cwd=proj, watch=watch, timeout=BUILD_TIMEOUT)
+    if out.startswith("MEMORY LIMIT") and GITHUB_ON:
+        return "This server has too little memory for this project, so it was built on GitHub instead.\n" + \
+            tool_build_on_github({"project": args["project"], "scheme": args.get("scheme", "rootless")}, ws, outbox)
     if code != 0:
-        return "BUILD FAILED\n" + out
+        return "BUILD FAILED\n" + out + error_places(out, proj)
     debs = [d for d in proj.glob("packages/*.deb") if d.stat().st_mtime >= started]
     if not debs:
         return "make finished but produced no .deb\n" + out
@@ -683,7 +708,7 @@ def github_result(client, commit: str, proj: Path, ws: Path, outbox: list, tell,
         raise GitHubError(f"GITHUB ERROR: the build ended ({run['conclusion']}) before compiling. This is not a problem in the code. "
                           f"See {run['html_url']}")
     return ("BUILD FAILED on GitHub. Fix these errors in the files, then call build_on_github again with only project.\n"
-            + compiler_errors(text))
+            + compiler_errors(text) + error_places(text, proj))
 
 
 def strip_html(t: str) -> str:
@@ -891,6 +916,44 @@ def describe(name: str, args: dict) -> str:
     return f"{VERBS.get(name, name)} {first[:80]}{'…' if len(first) > 80 else ''}".strip()
 
 
+class Fixer:
+    """Keeps the AI working on a failing build, and makes it change its approach when it goes in circles."""
+    MAX_NUDGES = 3      # answers in a row without a new build
+
+    def __init__(self):
+        self.failing = False
+        self.seen: dict[str, int] = {}
+        self.nudges = 0
+
+    def after_build(self, result: str) -> str:
+        """Looks at a build result. Returns advice to add to it."""
+        if "BUILD OK" in result:
+            self.failing = False
+            return ""
+        if "BUILD FAILED" not in result or "MEMORY LIMIT" in result:
+            return ""  # not a problem in the code
+        self.failing, self.nudges = True, 0
+        errors = sorted(set(re.findall(r"error: (.+)", result))) or [result[-300:]]
+        key = "|".join(errors[:5])  # without line numbers, they move with every edit
+        n = self.seen[key] = self.seen.get(key, 0) + 1
+        if n < 2:
+            return ""
+        return (f"\n[NOTE: these same errors came back {n} times, so your last fix did not work. Do something different: "
+                "read the whole function and the headers that declare what it uses, look for the first cause (a missing import, a wrong "
+                "type, an unbalanced brace earlier in the file, a file missing from the Makefile, a missing framework or library)"
+                + (", use web_search with the exact error text" if n > 2 else "")
+                + (", and rewrite that part from scratch with the same features" if n > 3 else "") + ".]")
+
+    def push_on(self) -> str:
+        """What to tell the AI when it wants to stop although the build still fails."""
+        if not self.failing or self.nudges >= self.MAX_NUDGES:
+            return ""
+        self.nudges += 1
+        return ("[Automatic check: the last build FAILED, so the job is not done. Don't answer yet. Find the cause, fix it with "
+                "edit_file and build again. Keep all features. Only if it needs something that only the user has "
+                "(for example a missing file), say exactly what.]")
+
+
 HEAVY = re.compile(r"\b(make|clang\S*|gcc|g\+\+|swiftc?|r2|rabin2|ipsw|class-dump)\b")
 
 
@@ -918,13 +981,21 @@ async def run_agent(chat_id: int, user_text: str, job: Job, outbox: list, bot=No
 
     final = ""
     stopped = False
-    for _ in range(MAX_STEPS):
+    fixer = Fixer()
+    tried_fixing = False
+    steps = 0
+    while steps < (FIX_STEPS if tried_fixing else MAX_STEPS):
+        steps += 1
         compact(messages)
         msg, used = await call_llm(messages, order, job)
         order = [used] + [m for m in order if m != used]  # stick with the model that works
         calls = msg.get("tool_calls")
         if not calls:
             final = (msg.get("content") or "").strip()
+            push = fixer.push_on()
+            if push:
+                messages += [{"role": "assistant", "content": final or "(no text)"}, {"role": "user", "content": push}]
+                continue
             break
         messages.append({"role": "assistant", "content": msg.get("content") or "", "tool_calls": calls})
 
@@ -942,6 +1013,8 @@ async def run_agent(chat_id: int, user_text: str, job: Job, outbox: list, bot=No
             result = await asyncio.to_thread(exec_tool, fn["name"], args, ws, outbox)
             log.info("tool %s: %.1fs", fn["name"], time.time() - t)
             job.finish(step, result)
+            if fn["name"] in ("build_tweak", "build_on_github"):
+                result += fixer.after_build(result)
             return result
 
         if all(c["function"]["name"] in READ_ONLY for c in calls):
@@ -950,9 +1023,13 @@ async def run_agent(chat_id: int, user_text: str, job: Job, outbox: list, bot=No
             results = [await run_call(c) for c in calls]
         for c, result in zip(calls, results):
             messages.append({"role": "tool", "tool_call_id": c["id"], "content": result})
+        tried_fixing = tried_fixing or fixer.failing
     else:
         stopped = True
         final = "Stopped: too many steps for one request. Say 'continue' and I'll pick up where I left off."
+
+    if fixer.failing:  # never let it look finished when it is not
+        final += "\n\n⚠️ The last build still fails. Say \"continue\" and I'll keep working on it."
 
     if stopped:
         # keep the tool work in memory so "continue" resumes instead of starting over

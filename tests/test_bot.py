@@ -419,6 +419,32 @@ def test_command_that_eats_memory_is_stopped(monkeypatch):
     assert "fine" in r and "MEMORY LIMIT" not in r
 
 
+def test_failing_build_is_not_given_up(monkeypatch):
+    results = iter(["BUILD FAILED\na.x:1:1: error: bad", "BUILD FAILED\na.x:9:1: error: bad", "BUILD OK"])
+    real = bot.exec_tool
+    monkeypatch.setattr(bot, "exec_tool", lambda n, *a: next(results) if n == "build_tweak" else real(n, *a))
+    build = call(("build_tweak", {"project": "P"}))
+    seen = ai(monkeypatch, lambda n, b: {1: build, 2: say("it is broken, sorry"), 3: build, 4: build}.get(n) or say("works"))
+    monkeypatch.setattr(bot, "API_RPM", 0)
+    b = FakeBot(); u, c, _ = update(b, text="go"); asyncio.run(bot.on_text(u, c))
+    assert "Automatic check" in seen[2][1]["messages"][-1]["content"]
+    assert "came back 2 times" in seen[3][1]["messages"][-1]["content"]
+    assert "works" in b.texts and not any("still fails" in t for t in b.texts)
+
+
+def test_giving_up_is_said_honestly(monkeypatch):
+    monkeypatch.setattr(bot, "exec_tool", lambda *a: "BUILD FAILED\nerror: bad"); monkeypatch.setattr(bot, "API_RPM", 0)
+    seen = ai(monkeypatch, lambda n, b: call(("build_tweak", {"project": "P"})) if n == 1 else say("all done!"))
+    b = FakeBot(); u, c, _ = update(b, text="go"); asyncio.run(bot.on_text(u, c))
+    assert len(seen) == 5 and any("last build still fails" in t for t in b.texts)
+
+
+def test_code_around_errors_is_shown():
+    ws = bot.workspace(CHAT); bot.write_text(ws, "P/src/a.mm", "\n".join(f"line{i}" for i in range(1, 30)))
+    for path in ("src/a.mm", "/home/runner/work/r/r/project/src/a.mm"):
+        assert ">> 12: line12" in bot.error_places(f"{path}:12:3: error: x\n../../etc/passwd:1:1: error: y", ws / "P")
+
+
 def fake_github(monkeypatch, log_text, deb, conclusion, private=True):
     asked = []
     out = io.BytesIO()
